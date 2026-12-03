@@ -222,6 +222,40 @@
     return text.replace(new RegExp("</(" + tagName + ")", "gi"), "<\\/$1");
   }
 
+  function isDataRef(ref) {
+    return /^data:/i.test(String(ref).trim());
+  }
+
+  function isExternalUrl(ref) {
+    var r = String(ref).trim();
+    return !isDataRef(r) && /^([a-zA-Z][a-zA-Z0-9+.-]*:|\/\/)/.test(r);
+  }
+
+  // srcset, iframe src and CSS url() can also fetch. They cannot be inlined, so srcset and
+  // iframe src keep only data: values, and CSS url() keeps everything except external targets.
+  function neutraliseExternalFetches(html) {
+    var out = html.replace(/<(img|source)\b[^>]*>/gi, function (tag) {
+      return tag.replace(/(\ssrcset\s*=\s*)(["'])(.*?)\2/i, function (all, prefix, quote, value) {
+        // Keep the value only if nothing is left after removing data: URIs and width/density descriptors.
+        var rest = value
+          .replace(/data:[^\s,]*(,[^\s,]*)?/gi, "")
+          .replace(/\s+\d+(\.\d+)?[wx]\b/gi, "")
+          .replace(/[\s,]/g, "");
+        return rest === "" ? all : "";
+      });
+    });
+    out = out.replace(/<iframe\b[^>]*>/gi, function (tag) {
+      return tag.replace(/(\ssrc\s*=\s*)(["'])(.*?)\2/i, function (all, prefix, quote, value) {
+        return isDataRef(value) ? all : "";
+      });
+    });
+    return out.replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, function (block) {
+      return block.replace(/url\(\s*(["']?)([^"')]*)\1\s*\)/gi, function (all, quote, target) {
+        return isExternalUrl(target) ? "url()" : all;
+      });
+    });
+  }
+
   async function inlineViewAssets(html, entry, viewId) {
     var baseDir = entry.indexOf("/") === -1 ? "" : entry.slice(0, entry.lastIndexOf("/") + 1);
     var assetTags = /<(script|link|img)\b[^>]*>(?:\s*<\/script\s*>)?/gi;
@@ -301,7 +335,7 @@
       viewId: view.id,
       relPath: entry,
     });
-    html = await inlineViewAssets(html, entry, view.id);
+    html = neutraliseExternalFetches(await inlineViewAssets(html, entry, view.id));
     customViewFrame.srcdoc = window.RawViewBridge.injectBridgeIntoHtml(html);
     customViewFrame.onload = function () {
       bridge.registerIframe(customViewFrame);

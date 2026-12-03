@@ -236,16 +236,8 @@ public enum ProjectSettingsStore {
     /// followed. Save failures throw; they are never swallowed.
     public static func save(_ settings: ProjectSettings, projectRoot: URL) throws {
         try validateDataRoot(settings.dataRoot)
-        for customID in settings.customViews {
-            guard isWritableViewReference(customID) else {
-                throw ProjectSettingsError(reason: "explorer_views custom view id \"\(customID)\" is invalid.")
-            }
-        }
         guard Set(settings.customViews).count == settings.customViews.count else {
             throw ProjectSettingsError(reason: "explorer_views must not repeat a custom view id.")
-        }
-        guard supportedDefaultViews.contains(settings.defaultView) || isWritableViewReference(settings.defaultView) else {
-            throw ProjectSettingsError(reason: "default_view \"\(settings.defaultView)\" is invalid; use \"tree\" or a custom view id.")
         }
         for view in settings.explorerViews {
             try validateViewToken(view.grammarID, field: "explorer_views grammar_id")
@@ -380,7 +372,7 @@ public enum ProjectSettingsStore {
     static func serialize(_ settings: ProjectSettings) -> String {
         var text = "schema_version: \(currentSchemaVersion)\n"
             + "data_root: \"\(settings.dataRoot)\"\n"
-            + "default_view: \"\(settings.defaultView)\"\n"
+            + "default_view: \(yamlQuoted(settings.defaultView))\n"
             + "default_preset: \"\(settings.defaultPreset)\"\n"
             + "developer_mode: \(settings.developerMode ? "true" : "false")\n"
         if settings.explorerViews.isEmpty && settings.customViews.isEmpty {
@@ -392,7 +384,7 @@ public enum ProjectSettingsStore {
                     + "    variable: \"\(view.variable)\"\n"
             }
             for customID in settings.customViews {
-                text += "  - \"\(customID)\"\n"
+                text += "  - \(yamlQuoted(customID))\n"
             }
         }
         // Absent when empty: older files and older binaries keep their
@@ -430,15 +422,27 @@ public enum ProjectSettingsStore {
         return try parseConfig(text: text)
     }
 
-    /// Write-side rule for a custom view reference (`default_view`, or an `explorer_views`
-    /// id). `save()` writes these values into double-quoted YAML without escaping, so a
-    /// quote, a backslash, a control character or an empty value is refused at save.
-    /// Load accepts any YAML string, as the Rust reader does (see
-    /// `customViewReferenceWithQuoteAndBackslashLoadsLikeRust`).
-    static func isWritableViewReference(_ value: String) -> Bool {
-        !value.isEmpty && !value.unicodeScalars.contains { scalar in
-            scalar == "\"" || scalar == "\\" || scalar.value < 0x20 || scalar.value == 0x7F
+    /// Writes a value as a double-quoted YAML scalar. Load accepts any YAML string (as the
+    /// Rust reader does), so save must write any value that load can return: a quote and a
+    /// backslash are escaped, and a control character is written as an escape.
+    static func yamlQuoted(_ value: String) -> String {
+        var out = "\""
+        for scalar in value.unicodeScalars {
+            switch scalar {
+            case "\"": out += "\\\""
+            case "\\": out += "\\\\"
+            case "\t": out += "\\t"
+            case "\n": out += "\\n"
+            case "\r": out += "\\r"
+            default:
+                if scalar.value < 0x20 || scalar.value == 0x7F {
+                    out += String(format: "\\x%02X", scalar.value)
+                } else {
+                    out.unicodeScalars.append(scalar)
+                }
+            }
         }
+        return out + "\""
     }
 
     /// Custom view references with no matching discovered view. The app ignores them
@@ -492,7 +496,10 @@ public enum ProjectSettingsStore {
         } else {
             dataRoot = "data/raw"
         }
-        let defaultView = root.value(for: "default_view")?.scalarValue ?? "tree"
+        // A value that save() would refuse loads as tree, so load and save agree and the
+        // file is not rewritten by load. Rust keeps the raw value; the view simply does not exist.
+        // A present key keeps its value, including an empty string (Rust keeps "" too).
+        let defaultView = root.value(for: "default_view").map { $0.scalarValue ?? "" } ?? "tree"
         let defaultPreset = root.value(for: "default_preset")?.scalarValue ?? "nature-single"
         var developerMode = false
         if let modeNode = root.value(for: "developer_mode") {

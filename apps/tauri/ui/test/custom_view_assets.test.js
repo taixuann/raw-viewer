@@ -182,3 +182,45 @@ test("a skipped entry's name and reason are shown", async () => {
   const out = await openView({ skipped: [{ name: "notes.txt", reason: "not a folder", broken: false }] });
   assert.ok(out.plotMeta.includes("notes.txt") && out.plotMeta.includes("not a folder"), out.plotMeta);
 });
+
+// #130 repair 2: srcset, iframe src and CSS url() must not fetch external targets.
+const EXTERNAL_HTML = [
+  "<!doctype html><html><head>",
+  '<link rel="stylesheet" href="style.css">',
+  '<style>.hero{background:url(https://evil.example/bg.png)}</style>',
+  "</head><body>",
+  '<img alt="a" srcset="https://evil.example/a.png 1x, assets/local.png 2x" src="logo.svg">',
+  '<picture><source srcset="//cdn.example/b.png 1x"><img alt="b" src="logo.svg"></picture>',
+  '<iframe src="https://evil.example/frame.html"></iframe>',
+  '<iframe src="http://evil.example/frame2.html"></iframe>',
+  "</body></html>",
+].join("");
+
+test("external srcset, iframe src and CSS url() are neutralised, local SVG still inlined", async () => {
+  const files = {
+    ...VIEW_FILES,
+    "crossbar/ui/index.html": EXTERNAL_HTML,
+    "crossbar/ui/style.css": ".x{background:url(//cdn.example/c.png)}",
+  };
+  const out = await openView({ files });
+  assert.ok(!/evil\.example|cdn\.example/.test(out.srcdoc), "an external fetch target remains: " + out.srcdoc.slice(0, 400));
+  assert.ok(!/https?:\/\//.test(out.srcdoc), "an http(s) URL remains in the srcdoc");
+  assert.ok(out.srcdoc.includes("data:image/svg+xml"), "local SVG is still inlined");
+});
+
+test("data: URIs in srcset, iframe src and CSS url() are kept", async () => {
+  const png = "data:image/png;base64,iVBORw0KGgo=";
+  const frame = "data:text/html;base64,PGgxPmk8L2gxPg==";
+  const html = [
+    "<!doctype html><html><head>",
+    "<style>.a{background:url(" + png + ")}</style>",
+    "</head><body>",
+    '<img alt="c" srcset="' + png + ' 1x" src="' + png + '">',
+    '<iframe src="' + frame + '"></iframe>',
+    "</body></html>",
+  ].join("");
+  const out = await openView({ files: { ...VIEW_FILES, "crossbar/ui/index.html": html } });
+  assert.ok(out.srcdoc.includes("url(" + png + ")"), "data: URI in CSS url() kept");
+  assert.ok(out.srcdoc.includes('srcset="' + png + ' 1x"'), "data: URI in srcset kept");
+  assert.ok(out.srcdoc.includes('src="' + frame + '"'), "data: URI in iframe src kept");
+});

@@ -520,3 +520,49 @@ explorer_views:
     #expect(loaded?.developerMode == true, "developer_mode was dropped with a quote or backslash reference")
     #expect(loaded?.dataRoot == "data/raw")
 }
+
+// #130 repair 2: load and save agree. A default_view that load accepts is written by save
+// (escaped), so a later save succeeds, reloads the same value and keeps the other settings.
+@Test(.globalConfigIsolated) func quotedDefaultViewRoundTripsThroughSave() throws {
+    let cases: [(line: String, value: String)] = [
+        (#"default_view: 'a"b'"#, "a\"b"),
+        (#"default_view: 'a\b'"#, "a\\b"),
+        (#"default_view: "a\tb""#, "a\tb"),
+        (#"default_view: """#, ""),
+    ]
+    for (line, value) in cases {
+        let root = try makeSettingsProject([".raw-viewer/config.yaml": "schema_version: 1\ndata_root: \"data/raw\"\n\(line)\ndeveloper_mode: true\n"])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let loaded = try ProjectSettingsStore.load(projectRoot: root)
+        #expect(loaded?.defaultView == value, "\(line): load must return the value")
+        let next = ProjectSettings(
+            dataRoot: "data/raw", defaultView: loaded?.defaultView ?? "tree",
+            defaultPreset: "nature-single", developerMode: false, explorerViews: [])
+        try ProjectSettingsStore.save(next, projectRoot: root)
+        let reloaded = try ProjectSettingsStore.load(projectRoot: root)
+        #expect(reloaded?.defaultView == value, "\(line): save must write the value so load returns it")
+        #expect(reloaded?.developerMode == false, "\(line): a later save did not keep the other settings")
+        #expect(reloaded?.dataRoot == "data/raw", "\(line): data_root lost after a later save")
+    }
+}
+
+// #130 repair 2: an explorer_views custom id with a quote round-trips through save.
+@Test(.globalConfigIsolated) func quotedExplorerCustomIDRoundTripsThroughSave() throws {
+    let root = try makeSettingsProject([".raw-viewer/config.yaml": """
+        schema_version: 1
+        data_root: "data/raw"
+        explorer_views:
+          - 'a"b'
+          - "ok-view"
+        """ + "\n"])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let loaded = try ProjectSettingsStore.load(projectRoot: root)
+    #expect(loaded?.customViews == ["a\"b", "ok-view"])
+    if let loaded {
+        try ProjectSettingsStore.save(loaded, projectRoot: root)
+    }
+    let reloaded = try ProjectSettingsStore.load(projectRoot: root)
+    #expect(reloaded?.customViews == ["a\"b", "ok-view"], "save must write the id so load returns it")
+    #expect(reloaded?.dataRoot == "data/raw")
+}
