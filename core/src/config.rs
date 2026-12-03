@@ -840,4 +840,25 @@ tree_grouping: [instrument, mode]
         );
         assert!(!config_file(&dir.path).exists());
     }
+
+    #[test]
+    fn explorer_views_and_default_view_accept_custom_view_ids() {
+        let dir = TempDir::new();
+        let file = config_file(&dir.path);
+        fs::write(
+            &file,
+            "\
+schema_version: 1
+default_view: crossbar-6x6
+explorer_views: [crossbar-6x6, tree]
+",
+        )
+        .unwrap();
+        let config = load_project_config(&dir.path).unwrap();
+        assert_eq!(config.default_view, "crossbar-6x6");
+        assert_eq!(
+            config.explorer_views,
+            vec!["crossbar-6x6".to_string(), "tree".to_string()]
+        );
+    }
 }

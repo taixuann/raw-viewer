@@ -20,6 +20,9 @@ struct ProjectSourcesSidebar: View {
     /// reference owned by project settings, never the grammar catalog.
     @Binding var facet: String
     var explorerViews: [ExplorerViewDefinition] = []
+    var customViews: [DiscoveredCustomView] = []
+    var activeCustomViewID: String? = nil
+    var onSelectCustomView: ((String?) -> Void)? = nil
     var catalog: FilenameGrammarCatalog? = nil
     var viewError: String? = nil
     var onAddView: ((String, String) -> Void)? = nil
@@ -68,6 +71,9 @@ struct ProjectSourcesSidebar: View {
         expandedDirectoryIDs: Binding<Set<String>> = .constant([]),
         facet: Binding<String> = .constant("tree"),
         explorerViews: [ExplorerViewDefinition] = [],
+        customViews: [DiscoveredCustomView] = [],
+        activeCustomViewID: String? = nil,
+        onSelectCustomView: ((String?) -> Void)? = nil,
         catalog: FilenameGrammarCatalog? = nil,
         viewError: String? = nil,
         onAddView: ((String, String) -> Void)? = nil,
@@ -93,6 +99,9 @@ struct ProjectSourcesSidebar: View {
         self._expandedDirectoryIDs = expandedDirectoryIDs
         self._facet = facet
         self.explorerViews = explorerViews
+        self.customViews = customViews
+        self.activeCustomViewID = activeCustomViewID
+        self.onSelectCustomView = onSelectCustomView
         self.catalog = catalog
         self.viewError = viewError
         self.onAddView = onAddView
@@ -614,10 +623,11 @@ struct ProjectSourcesSidebar: View {
     private var groupingMenu: some View {
         Menu {
             Button {
+                onSelectCustomView?(nil)
                 treeGroupingMode = "grammar"
                 onUpdateGrouping?()
             } label: {
-                if treeGroupingMode == "grammar" {
+                if activeCustomViewID == nil && treeGroupingMode == "grammar" {
                     Label(treeGroupingFields.isEmpty ? "Grammar Tree" : "Grammar Tree: \(Self.levelSummary(treeGroupingFields))", systemImage: "checkmark")
                 } else {
                     Text("Grammar Tree")
@@ -625,10 +635,11 @@ struct ProjectSourcesSidebar: View {
             }
 
             Button {
+                onSelectCustomView?(nil)
                 treeGroupingMode = "folder"
                 onUpdateGrouping?()
             } label: {
-                if treeGroupingMode == "folder" {
+                if activeCustomViewID == nil && treeGroupingMode == "folder" {
                     Label("Physical Folder Tree", systemImage: "checkmark")
                 } else {
                     Text("Physical Folder Tree")
@@ -636,13 +647,29 @@ struct ProjectSourcesSidebar: View {
             }
 
             Button {
+                onSelectCustomView?(nil)
                 treeGroupingMode = "flat"
                 onUpdateGrouping?()
             } label: {
-                if treeGroupingMode == "flat" {
+                if activeCustomViewID == nil && treeGroupingMode == "flat" {
                     Label("Flat List", systemImage: "checkmark")
                 } else {
                     Text("Flat List")
+                }
+            }
+
+            if !customViews.isEmpty {
+                Divider()
+                ForEach(customViews) { view in
+                    Button {
+                        onSelectCustomView?(view.id)
+                    } label: {
+                        if activeCustomViewID == view.id {
+                            Label(view.manifest.title, systemImage: "checkmark")
+                        } else {
+                            Label(view.manifest.title, systemImage: view.manifest.icon ?? "square.grid.2x2")
+                        }
+                    }
                 }
             }
 
