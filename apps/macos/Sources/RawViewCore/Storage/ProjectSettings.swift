@@ -17,6 +17,8 @@ public struct ProjectSettings: Sendable, Equatable {
     /// identity lives here, never in the grammar catalog). Empty means no
     /// semantic grouping views; Tree/None stay structural.
     public let explorerViews: [ExplorerViewDefinition]
+    /// Ordered custom view IDs referenced in `explorer_views` (e.g. `"crossbar-6x6"`).
+    public let customViews: [String]
     /// Optional per-grammar Explorer source-label rows. Absent in older
     /// files means no customization (exact filename display).
     public let sourceLabels: [SourceLabelLayout]
@@ -30,6 +32,7 @@ public struct ProjectSettings: Sendable, Equatable {
     public init(
         dataRoot: String, defaultView: String = "tree", defaultPreset: String = "nature-single",
         developerMode: Bool = false, explorerViews: [ExplorerViewDefinition] = [],
+        customViews: [String] = [],
         sourceLabels: [SourceLabelLayout] = [],
         profiles: ProfilesConfig = ProfilesConfig(),
         grammar: FilenameGrammar? = nil,
@@ -40,6 +43,7 @@ public struct ProjectSettings: Sendable, Equatable {
         self.defaultPreset = defaultPreset
         self.developerMode = developerMode
         self.explorerViews = explorerViews
+        self.customViews = customViews
         self.sourceLabels = sourceLabels
         self.profiles = profiles
         self.grammar = grammar
@@ -221,7 +225,8 @@ public enum ProjectSettingsStore {
         if isLegacy {
             return try parseLegacy(text: text)
         } else {
-            return try parseConfig(text: text)
+            let discovered = Set((try? CustomViewDiscovery.discover(projectRoot: projectRoot))?.map(\.id) ?? [])
+            return try parseConfig(text: text, discoveredCustomViewIDs: discovered)
         }
     }
 
@@ -232,8 +237,20 @@ public enum ProjectSettingsStore {
     /// followed. Save failures throw; they are never swallowed.
     public static func save(_ settings: ProjectSettings, projectRoot: URL) throws {
         try validateDataRoot(settings.dataRoot)
-        guard supportedDefaultViews.contains(settings.defaultView) else {
-            throw ProjectSettingsError(reason: "default_view \"\(settings.defaultView)\" is not supported; use \"tree\".")
+        for customID in settings.customViews {
+            guard CustomViewDiscovery.isValidViewID(customID) else {
+                throw ProjectSettingsError(reason: "explorer_views custom view id \"\(customID)\" is invalid.")
+            }
+        }
+        guard Set(settings.customViews).count == settings.customViews.count else {
+            throw ProjectSettingsError(reason: "explorer_views must not repeat a custom view id.")
+        }
+        let discoveredIDs = Set((try? CustomViewDiscovery.discover(projectRoot: projectRoot))?.map(\.id) ?? [])
+        let isValidDefaultView = supportedDefaultViews.contains(settings.defaultView)
+            || settings.customViews.contains(settings.defaultView)
+            || discoveredIDs.contains(settings.defaultView)
+        guard isValidDefaultView else {
+            throw ProjectSettingsError(reason: "default_view \"\(settings.defaultView)\" is not supported; use \"tree\" or a discovered custom view id.")
         }
         for view in settings.explorerViews {
             try validateViewToken(view.grammarID, field: "explorer_views grammar_id")
@@ -371,13 +388,16 @@ public enum ProjectSettingsStore {
             + "default_view: \"\(settings.defaultView)\"\n"
             + "default_preset: \"\(settings.defaultPreset)\"\n"
             + "developer_mode: \(settings.developerMode ? "true" : "false")\n"
-        if settings.explorerViews.isEmpty {
+        if settings.explorerViews.isEmpty && settings.customViews.isEmpty {
             text += "explorer_views: []\n"
         } else {
             text += "explorer_views:\n"
             for view in settings.explorerViews {
                 text += "  - grammar_id: \"\(view.grammarID)\"\n"
                     + "    variable: \"\(view.variable)\"\n"
+            }
+            for customID in settings.customViews {
+                text += "  - \"\(customID)\"\n"
             }
         }
         // Absent when empty: older files and older binaries keep their
@@ -415,7 +435,7 @@ public enum ProjectSettingsStore {
         return try parseConfig(text: text)
     }
 
-    static func parseConfig(text: String) throws -> ProjectSettings {
+    static func parseConfig(text: String, discoveredCustomViewIDs: Set<String> = []) throws -> ProjectSettings {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw ProjectSettingsError(reason: "schema_version is required.")
@@ -456,9 +476,6 @@ public enum ProjectSettingsStore {
             dataRoot = "data/raw"
         }
         let defaultView = root.value(for: "default_view")?.scalarValue ?? "tree"
-        guard supportedDefaultViews.contains(defaultView) else {
-            throw ProjectSettingsError(reason: "default_view must be \"tree\"; found \"\(defaultView)\".")
-        }
         let defaultPreset = root.value(for: "default_preset")?.scalarValue ?? "nature-single"
         var developerMode = false
         if let modeNode = root.value(for: "developer_mode") {
@@ -468,13 +485,21 @@ public enum ProjectSettingsStore {
             developerMode = (raw == "true")
         }
         var explorerViews: [ExplorerViewDefinition] = []
+        var customViews: [String] = []
         if let viewsNode = root.value(for: "explorer_views") {
             guard let items = viewsNode.listItems else {
-                throw ProjectSettingsError(reason: "explorer_views must be a YAML list of grammar_id/variable references.")
+                throw ProjectSettingsError(reason: "explorer_views must be a YAML list of grammar_id/variable references or custom view ids.")
             }
             for item in items {
+                if let customID = item.scalarValue {
+                    guard CustomViewDiscovery.isValidViewID(customID) else {
+                        throw ProjectSettingsError(reason: "explorer_views custom view id \"\(customID)\" is invalid.")
+                    }
+                    customViews.append(customID)
+                    continue
+                }
                 guard let entries = item.mapEntries else {
-                    throw ProjectSettingsError(reason: "each explorer_views entry must be a mapping with grammar_id and variable.")
+                    throw ProjectSettingsError(reason: "each explorer_views entry must be a custom view id string or a mapping with grammar_id and variable.")
                 }
                 for entry in entries where entry.key != "grammar_id" && entry.key != "variable" {
                     throw ProjectSettingsError(reason: "unknown explorer_views key \"\(entry.key)\"; expected grammar_id, variable.")
@@ -491,6 +516,15 @@ public enum ProjectSettingsStore {
             guard Set(seen).count == seen.count else {
                 throw ProjectSettingsError(reason: "explorer_views must not repeat a (grammar_id, variable) reference.")
             }
+            guard Set(customViews).count == customViews.count else {
+                throw ProjectSettingsError(reason: "explorer_views must not repeat a custom view id.")
+            }
+        }
+        let isValidDefaultView = supportedDefaultViews.contains(defaultView)
+            || customViews.contains(defaultView)
+            || discoveredCustomViewIDs.contains(defaultView)
+        guard isValidDefaultView else {
+            throw ProjectSettingsError(reason: "default_view must be \"tree\" or a discovered custom view id; found \"\(defaultView)\".")
         }
         var sourceLabels: [SourceLabelLayout] = []
         if let labelsNode = root.value(for: "source_labels") {
@@ -654,7 +688,8 @@ public enum ProjectSettingsStore {
 
         return ProjectSettings(
             dataRoot: dataRoot, defaultView: defaultView, defaultPreset: defaultPreset,
-            developerMode: developerMode, explorerViews: explorerViews, sourceLabels: sourceLabels,
+            developerMode: developerMode, explorerViews: explorerViews, customViews: customViews,
+            sourceLabels: sourceLabels,
             profiles: profilesConfig, grammar: parsedGrammar, treeGrouping: treeGrouping)
     }
 

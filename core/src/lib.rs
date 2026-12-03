@@ -16,6 +16,7 @@ pub mod paths;
 pub mod profile;
 pub mod project;
 pub mod reader;
+pub mod views;
 pub mod yaml;
 
 /// Placeholder identity for the shared core.

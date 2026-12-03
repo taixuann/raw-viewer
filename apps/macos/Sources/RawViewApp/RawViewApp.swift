@@ -309,9 +309,16 @@ final class RawViewModel: ObservableObject {
     /// grammar-variable reference. Never a bare variable name.
     @Published var selectedExplorerView = "tree"
     @Published var explorerViews: [ExplorerViewDefinition] = []
+    @Published var discoveredCustomViews: [DiscoveredCustomView] = []
+    @Published var activeCustomViewID: String? = nil
     @Published var explorerCatalog: FilenameGrammarCatalog? = nil
     @Published var explorerViewError: String? = nil
     @Published var sourceLabelLayouts: [SourceLabelLayout] = []
+
+    var activeCustomView: DiscoveredCustomView? {
+        guard let activeCustomViewID else { return nil }
+        return discoveredCustomViews.first(where: { $0.id == activeCustomViewID })
+    }
 
     // MARK: - Issue #72: Unified Explorer (grammar tree grouping & multi-select filtering)
     @Published var treeGroupingMode: String = "grammar" // "grammar", "folder", "flat"
@@ -417,6 +424,8 @@ final class RawViewModel: ObservableObject {
     func refreshExplorerViews() {
         guard let project else {
             explorerViews = []
+            discoveredCustomViews = []
+            activeCustomViewID = nil
             explorerCatalog = nil
             explorerViewError = nil
             sourceLabelLayouts = []
@@ -425,10 +434,110 @@ final class RawViewModel: ObservableObject {
         let saved = try? ProjectSettingsStore.load(projectRoot: project.root)
         explorerViews = saved?.explorerViews ?? []
         sourceLabelLayouts = saved?.sourceLabels ?? []
+        do {
+            let discovered = try CustomViewDiscovery.discover(projectRoot: project.root)
+            let configuredOrder = saved?.customViews ?? []
+            if configuredOrder.isEmpty {
+                discoveredCustomViews = discovered
+            } else {
+                let rank = Dictionary(uniqueKeysWithValues: configuredOrder.enumerated().map { ($0.element, $0.offset) })
+                discoveredCustomViews = discovered.sorted { lhs, rhs in
+                    let lRank = rank[lhs.id] ?? Int.max
+                    let rRank = rank[rhs.id] ?? Int.max
+                    if lRank != rRank { return lRank < rRank }
+                    return lhs.id < rhs.id
+                }
+            }
+            if let activeID = activeCustomViewID, !discoveredCustomViews.contains(where: { $0.id == activeID }) {
+                activeCustomViewID = nil
+            }
+        } catch {
+            discoveredCustomViews = []
+            activeCustomViewID = nil
+            explorerViewError = "Custom view discovery error: \(error.localizedDescription)"
+        }
         let effectiveCatalog = FilenameGrammarEngine.loadEffective(project: project)
         explorerCatalog = effectiveCatalog
         if explorerViewError?.hasPrefix("Filename grammar") == true { explorerViewError = nil }
         validateExplorerSelection()
+    }
+
+    func selectCustomView(_ id: String?) {
+        activeCustomViewID = id
+        guard let id, let view = discoveredCustomViews.first(where: { $0.id == id }) else { return }
+        if let presetID = view.manifest.defaultPreset,
+           let matched = availablePresets.first(where: { $0.id == presetID }) {
+            selectedPreset = matched
+        }
+    }
+
+    func customViewFilesJSON() throws -> String {
+        let grammar = explorerCatalog?.activeGrammar ?? explorerCatalog?.grammars.first
+        let items = CustomViewBridgeHelper.buildFileItems(
+            sources: sources,
+            inspections: inspections,
+            grammar: grammar,
+            facetIndex: facetIndex
+        )
+        let data = try JSONEncoder().encode(items)
+        return String(data: data, encoding: .utf8) ?? "[]"
+    }
+
+    func customViewReadTraceJSON(path: String) async throws -> String {
+        guard let project else {
+            throw CustomViewError.ioError("No project is open.")
+        }
+        let source = try CustomViewBridgeHelper.resolveSource(relativePath: path, in: sources, dataRoot: project.rawRoot)
+        let measurement: NormalizedMeasurement
+        if let cached = sourceStates[source.id]?.measurement {
+            measurement = cached
+        } else {
+            measurement = try await InstrumentReader.load(source.url, project: project, cache: cache)
+        }
+        let data = try CustomViewBridgeHelper.encodeNormalizedMeasurementJSON(measurement)
+        return String(data: data, encoding: .utf8) ?? "{}"
+    }
+
+    func customViewSelectTraces(paths: [String], preset: String?, focused: String?) {
+        let resolvedIDs = Set(paths.compactMap { path -> String? in
+            if let project,
+               let resolved = try? CustomViewBridgeHelper.resolveSource(relativePath: path, in: sources, dataRoot: project.rawRoot) {
+                return resolved.id
+            }
+            return sources.first(where: { $0.id == path || $0.relativePath == path })?.id
+        })
+        if let preset, let matched = availablePresets.first(where: { $0.id == preset }) {
+            selectedPreset = matched
+        }
+        updateSelection(resolvedIDs)
+        if let focused, resolvedIDs.contains(focused) {
+            focusedSourceID = focused
+            loadFocused()
+        }
+    }
+
+    func customViewRenderPlot(paths: [String], preset: String?, x: String?, y: [String]?) {
+        customViewSelectTraces(paths: paths, preset: preset, focused: nil)
+        if x != nil || y != nil {
+            for id in selectedSourceIDs {
+                let base = sourceStates[id]?.measurement
+                let profileID = base?.provenance["profile_id"] ?? ""
+                let variantID = base?.provenance["variant_id"] ?? ""
+                axisOverrides[id] = AxisOverride(profileID: profileID, variantID: variantID, x: x, y: y)
+            }
+        }
+    }
+
+    func customViewContextJSON(activeViewID: String) throws -> String {
+        let payload: [String: Any] = [
+            "projectName": project?.root.lastPathComponent ?? "",
+            "dataRoot": project?.dataRootRelativePath ?? "data/raw",
+            "activeViewId": activeViewID,
+            "defaultPreset": selectedPreset.id,
+            "selectedPaths": orderedSelectedSourceIDs
+        ]
+        let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        return String(data: data, encoding: .utf8) ?? "{}"
     }
 
     /// Full reload of grammar catalog, tree hierarchy, and facet views
@@ -1502,11 +1611,13 @@ final class RawViewModel: ObservableObject {
         inspectionCancelled = false
         axisOverrides = [:]
         selectedExplorerView = "tree"
+        activeCustomViewID = nil
         explorerViewError = nil
         rebuildCache()
         let loadedPresets = PresetCatalog.load(project: context)
         availablePresets = loadedPresets
-        if let settings = try? ProjectSettingsStore.load(projectRoot: context.root) {
+        let loadedSettings = try? ProjectSettingsStore.load(projectRoot: context.root)
+        if let settings = loadedSettings {
             developerMode = settings.developerMode
             if let grouping = settings.treeGrouping, !grouping.isEmpty {
                 treeGroupingFields = grouping
@@ -1524,6 +1635,11 @@ final class RawViewModel: ObservableObject {
         }
         restoreTemporaryFilter()
         refreshExplorerViews()
+        if let defaultView = loadedSettings?.defaultView,
+           defaultView != "tree",
+           discoveredCustomViews.contains(where: { $0.id == defaultView }) {
+            selectCustomView(defaultView)
+        }
         refreshProjectSnapshotPackages()
         // Discovery runs through the cancellable core seam off the main actor so
         // large raw directories never block the UI. Cancellation propagates to
@@ -1855,26 +1971,69 @@ struct RawViewShell: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            HSplitView {
-                sidebarPane
-                    .frame(minWidth: 220, idealWidth: 260, maxWidth: 360)
-                    .frame(maxHeight: .infinity)
-                    .overlay(alignment: .trailing) {
-                        Rectangle().fill(Color(nsColor: .separatorColor)).frame(width: 1)
+            if let customView = model.activeCustomView, let project = model.project {
+                VStack(spacing: 0) {
+                    customViewHeader(customView)
+                    Divider()
+                    if customView.manifest.layout == .full {
+                        CustomViewWebContainer(
+                            view: customView,
+                            projectRoot: project.root,
+                            selectedPaths: model.orderedSelectedSourceIDs,
+                            model: model
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        HSplitView {
+                            CustomViewWebContainer(
+                                view: customView,
+                                projectRoot: project.root,
+                                selectedPaths: model.orderedSelectedSourceIDs,
+                                model: model
+                            )
+                            .frame(minWidth: 320, idealWidth: 460, maxWidth: .infinity, maxHeight: .infinity)
+                            .overlay(alignment: .trailing) {
+                                Rectangle().fill(Color(nsColor: .separatorColor)).frame(width: 1)
+                            }
+
+                            Group {
+                                galleryPane
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                            if model.showInspector {
+                                inspector
+                                    .frame(minWidth: 240, idealWidth: 280, maxWidth: 450)
+                                    .frame(maxHeight: .infinity)
+                                    .overlay(alignment: .leading) {
+                                        Rectangle().fill(Color(nsColor: .separatorColor)).frame(width: 1)
+                                    }
+                            }
+                        }
                     }
-
-                Group {
-                    galleryPane
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                if model.showInspector {
-                    inspector
-                        .frame(minWidth: 240, idealWidth: 280, maxWidth: 450)
+            } else {
+                HSplitView {
+                    sidebarPane
+                        .frame(minWidth: 220, idealWidth: 260, maxWidth: 360)
                         .frame(maxHeight: .infinity)
-                        .overlay(alignment: .leading) {
+                        .overlay(alignment: .trailing) {
                             Rectangle().fill(Color(nsColor: .separatorColor)).frame(width: 1)
                         }
+
+                    Group {
+                        galleryPane
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if model.showInspector {
+                        inspector
+                            .frame(minWidth: 240, idealWidth: 280, maxWidth: 450)
+                            .frame(maxHeight: .infinity)
+                            .overlay(alignment: .leading) {
+                                Rectangle().fill(Color(nsColor: .separatorColor)).frame(width: 1)
+                            }
+                    }
                 }
             }
         }
@@ -1911,6 +2070,54 @@ struct RawViewShell: View {
         }
         .onChange(of: model.focusedSourceID) { _, _ in model.loadFocused() }
         .onChange(of: model.selectedSourceIDs) { _, new in model.updateSelection(new) }
+    }
+
+    @ViewBuilder
+    private func customViewHeader(_ view: DiscoveredCustomView) -> some View {
+        HStack(spacing: 10) {
+            Button {
+                model.selectCustomView(nil)
+            } label: {
+                Label("Explorer", systemImage: "chevron.left")
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Label(view.manifest.title, systemImage: view.manifest.icon ?? "square.grid.2x2")
+                .font(.system(size: 12, weight: .semibold))
+
+            if model.discoveredCustomViews.count > 1 {
+                Menu {
+                    Button("Standard Explorer") {
+                        model.selectCustomView(nil)
+                    }
+                    Divider()
+                    ForEach(model.discoveredCustomViews) { item in
+                        Button(item.manifest.title) {
+                            model.selectCustomView(item.id)
+                        }
+                    }
+                } label: {
+                    Text("Switch View")
+                        .font(.system(size: 11))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            }
+
+            Spacer()
+
+            Text(view.manifest.layout.rawValue.uppercased())
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.06)))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     @ViewBuilder
@@ -2041,6 +2248,9 @@ struct RawViewShell: View {
                     expandedDirectoryIDs: $model.expandedDirectoryIDs,
                     facet: $model.selectedExplorerView,
                     explorerViews: model.explorerViews,
+                    customViews: model.discoveredCustomViews,
+                    activeCustomViewID: model.activeCustomViewID,
+                    onSelectCustomView: { model.selectCustomView($0) },
                     catalog: model.explorerCatalog,
                     viewError: model.explorerViewError,
                     onAddView: { model.addExplorerView(grammarID: $0, variable: $1) },

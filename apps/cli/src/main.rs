@@ -49,6 +49,12 @@ enum Commands {
         cmd: ProfilesCommands,
     },
 
+    #[command(about = "Project custom views commands")]
+    Views {
+        #[command(subcommand)]
+        cmd: ViewsCommands,
+    },
+
     #[command(about = "Manage optional lab packages")]
     Packages {
         #[command(subcommand)]
@@ -151,6 +157,15 @@ enum GrammarCommands {
             help = "Filename(s) to test against grammar"
         )]
         filenames: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ViewsCommands {
+    #[command(about = "List discovered project custom views")]
+    List {
+        #[arg(long, default_value = ".", help = "Project path")]
+        project: PathBuf,
     },
 }
 
@@ -450,6 +465,9 @@ fn main() {
                 commands::profiles::create_profile(id, name.as_deref(), out.as_deref()),
             ),
         },
+        Commands::Views { cmd } => match cmd {
+            ViewsCommands::List { project } => ("views.list", list_custom_views_cli(project)),
+        },
         Commands::Packages { cmd } => match cmd {
             PackagesCommands::List => ("packages.list", commands::packages::list()),
             PackagesCommands::Install {
@@ -534,5 +552,25 @@ fn main() {
             }
             process::exit(result.exit_code);
         }
+    }
+}
+
+fn list_custom_views_cli(project: &std::path::Path) -> CliResult {
+    if !project.exists() {
+        return CliResult::not_found(format!(
+            "project path does not exist: {}",
+            project.display().to_string().replace('\\', "/")
+        ));
+    }
+    let explorer = match raw_viewer_core::explorer::Explorer::open(project) {
+        Ok(exp) => exp,
+        Err(e) => return CliResult::validation(format!("failed to open project: {e}")),
+    };
+    match explorer.list_custom_views() {
+        Ok(views) => CliResult::ok(serde_json::json!({
+            "project": project.display().to_string().replace('\\', "/"),
+            "views": views,
+        })),
+        Err(e) => CliResult::validation(format!("failed to list custom views: {e}")),
     }
 }

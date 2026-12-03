@@ -38,6 +38,9 @@ pub const SESSION_DIR: &str = "session";
 /// Plot preset directory under the project metadata directory.
 pub const PRESET_DIR: &str = "preset";
 
+/// Custom views directory under the project metadata directory.
+pub const VIEWS_DIR: &str = "views";
+
 /// Operating system whose path rules should be applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetOs {

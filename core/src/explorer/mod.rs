@@ -10,6 +10,10 @@ use crate::project::{ProjectContext, ProjectError};
 use crate::reader::{
     decode_with_format, inspect as inspect_generic_table, load_measurement, ReaderError,
 };
+use crate::views::{
+    list_custom_views as discover_custom_views, load_custom_view_asset as read_custom_view_asset,
+    CustomViewSummary, ViewError,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -166,6 +170,7 @@ pub enum ExplorerError {
     Reader(ReaderError),
     Config(ConfigError),
     Paths(ResolveError),
+    View(ViewError),
     AmbiguousProfile { candidate_ids: Vec<String> },
     InvalidSource(String),
 }
@@ -178,6 +183,7 @@ impl std::fmt::Display for ExplorerError {
             ExplorerError::Reader(e) => write!(f, "{e}"),
             ExplorerError::Config(e) => write!(f, "{e}"),
             ExplorerError::Paths(e) => write!(f, "{e}"),
+            ExplorerError::View(e) => write!(f, "{e}"),
             ExplorerError::AmbiguousProfile { candidate_ids } => {
                 write!(
                     f,
@@ -220,6 +226,12 @@ impl From<ConfigError> for ExplorerError {
 impl From<ResolveError> for ExplorerError {
     fn from(e: ResolveError) -> Self {
         ExplorerError::Paths(e)
+    }
+}
+
+impl From<ViewError> for ExplorerError {
+    fn from(e: ViewError) -> Self {
+        ExplorerError::View(e)
     }
 }
 
@@ -270,6 +282,30 @@ impl Explorer {
 
     pub fn effective_grammar(&self) -> &EffectiveGrammar {
         &self.effective_grammar
+    }
+
+    pub fn list_custom_views(&self) -> Result<Vec<CustomViewSummary>, ExplorerError> {
+        let mut discovered = discover_custom_views(&self.project.root)?;
+        let configured = &self.project.config.explorer_views;
+        if configured.is_empty() {
+            return Ok(discovered);
+        }
+        let mut ordered = Vec::with_capacity(discovered.len());
+        for configured_id in configured {
+            if let Some(pos) = discovered.iter().position(|v| &v.id == configured_id) {
+                ordered.push(discovered.remove(pos));
+            }
+        }
+        ordered.extend(discovered);
+        Ok(ordered)
+    }
+
+    pub fn load_custom_view_asset(
+        &self,
+        view_id: &str,
+        rel_path: &str,
+    ) -> Result<Vec<u8>, ExplorerError> {
+        read_custom_view_asset(&self.project.root, view_id, rel_path).map_err(ExplorerError::from)
     }
 
     pub fn list_profiles(&self) -> Vec<ProfileSummary> {

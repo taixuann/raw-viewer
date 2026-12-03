@@ -4,6 +4,7 @@
 use raw_viewer_core::explorer::{
     Explorer, InspectionReport, InventoryReport, MatchOutcome, ProfileSummary, ProjectSummary,
 };
+use raw_viewer_core::views::CustomViewSummary;
 use std::path::Path;
 
 fn main() {
@@ -15,7 +16,9 @@ fn main() {
             list_profiles,
             match_file,
             inspect,
-            load_measurement
+            load_measurement,
+            list_custom_views,
+            read_custom_view_asset
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -70,6 +73,25 @@ fn load_measurement(root: String, relative_path: String) -> Result<serde_json::V
     Ok(measurement.to_golden_json())
 }
 
+#[tauri::command]
+fn list_custom_views(root: String) -> Result<Vec<CustomViewSummary>, String> {
+    let explorer = Explorer::open(Path::new(&root)).map_err(|e| e.to_string())?;
+    explorer.list_custom_views().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn read_custom_view_asset(
+    root: String,
+    view_id: String,
+    rel_path: String,
+) -> Result<String, String> {
+    let explorer = Explorer::open(Path::new(&root)).map_err(|e| e.to_string())?;
+    let bytes = explorer
+        .load_custom_view_asset(&view_id, &rel_path)
+        .map_err(|e| e.to_string())?;
+    String::from_utf8(bytes).map_err(|e| format!("asset is not valid UTF-8: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,5 +118,65 @@ mod tests {
             report.tokens.get("application-mode").map(String::as_str),
             Some("dual-sweep")
         );
+    }
+
+    #[test]
+    fn tauri_list_custom_views_and_read_asset_parity() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "rawview-tauri-views-{}-{unique}",
+            std::process::id()
+        ));
+        let view_dir = root.join(".raw-viewer/views/crossbar-6x6");
+        std::fs::create_dir_all(view_dir.join("assets")).unwrap();
+        std::fs::create_dir_all(root.join("data/raw")).unwrap();
+        std::fs::write(
+            root.join(".raw-viewer/config.yaml"),
+            "schema_version: 1\ndata_root: data/raw\n",
+        )
+        .unwrap();
+        std::fs::write(
+            view_dir.join("view.yaml"),
+            "schema_version: 1\nid: crossbar-6x6\ntitle: \"Crossbar 6x6\"\nlayout: \"hybrid\"\n",
+        )
+        .unwrap();
+        std::fs::write(view_dir.join("index.html"), "<h1>Crossbar</h1>").unwrap();
+        std::fs::write(view_dir.join("assets/app.js"), "window.ok = true;").unwrap();
+
+        let root_str = root.display().to_string();
+        let views = list_custom_views(root_str.clone()).expect("list_custom_views");
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].id, "crossbar-6x6");
+        assert_eq!(views[0].title, "Crossbar 6x6");
+        assert_eq!(views[0].entry, "index.html");
+
+        let html = read_custom_view_asset(
+            root_str.clone(),
+            "crossbar-6x6".to_string(),
+            "index.html".to_string(),
+        )
+        .expect("read index.html");
+        assert_eq!(html, "<h1>Crossbar</h1>");
+
+        let js = read_custom_view_asset(
+            root_str.clone(),
+            "crossbar-6x6".to_string(),
+            "assets/app.js".to_string(),
+        )
+        .expect("read nested asset");
+        assert_eq!(js, "window.ok = true;");
+
+        let err = read_custom_view_asset(
+            root_str,
+            "crossbar-6x6".to_string(),
+            "../config.yaml".to_string(),
+        )
+        .expect_err("must reject traversal");
+        assert!(err.contains("traversal"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
