@@ -4,9 +4,131 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>RawView</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font-size: 13px;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        display: flex;
+        flex-direction: column;
+        height: 100vh;
+        overflow: hidden;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 8px 12px;
+        border-bottom: 1px solid rgba(128, 128, 128, 0.25);
+        flex-shrink: 0;
+      }
+      #core-status {
+        margin: 0;
+        font-size: 12px;
+        opacity: 0.75;
+        white-space: nowrap;
+      }
+      #project-root-input {
+        flex: 1;
+        min-width: 180px;
+        padding: 4px 8px;
+      }
+      #view-switcher {
+        min-width: 160px;
+        padding: 4px 8px;
+      }
+      main {
+        flex: 1;
+        display: flex;
+        min-height: 0;
+      }
+      #view-pane {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        overflow: auto;
+      }
+      #builtin-inventory {
+        list-style: none;
+        margin: 0;
+        padding: 8px 12px;
+      }
+      #builtin-inventory li {
+        padding: 4px 6px;
+        cursor: pointer;
+        border-radius: 4px;
+      }
+      #builtin-inventory li.selected {
+        background: rgba(59, 130, 246, 0.2);
+      }
+      #custom-view-frame {
+        border: 0;
+        width: 100%;
+        height: 100%;
+        flex: 1;
+        display: none;
+      }
+      #plot-pane {
+        width: 42%;
+        min-width: 280px;
+        border-left: 1px solid rgba(128, 128, 128, 0.25);
+        padding: 10px 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        overflow: auto;
+      }
+      #plot-pane.hidden {
+        display: none;
+      }
+      #plot-meta {
+        font-size: 12px;
+        opacity: 0.8;
+      }
+      #plot-svg {
+        width: 100%;
+        height: 260px;
+        border: 1px solid rgba(128, 128, 128, 0.25);
+        border-radius: 4px;
+      }
+    </style>
   </head>
   <body>
-    <p id="core-status">loading</p>
+    <header>
+      <p id="core-status">loading</p>
+      <input
+        id="project-root-input"
+        type="text"
+        placeholder="Project root path..."
+        aria-label="Project root path"
+      />
+      <button id="open-project-btn" type="button">Open</button>
+      <select id="view-switcher" aria-label="Active view" disabled>
+        <option value="__builtin__">Inventory (Built-in)</option>
+      </select>
+    </header>
+    <main>
+      <section id="view-pane">
+        <ul id="builtin-inventory"></ul>
+        <iframe
+          id="custom-view-frame"
+          title="Custom View"
+          sandbox="allow-scripts"
+        ></iframe>
+      </section>
+      <aside id="plot-pane">
+        <div id="plot-meta">No trace selected</div>
+        <svg id="plot-svg" viewBox="0 0 400 240" preserveAspectRatio="none"></svg>
+      </aside>
+    </main>
+    <script src="rawview-bridge.js"></script>
     <script src="main.js"></script>
   </body>
 </html>
