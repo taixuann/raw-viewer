@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 660 380" width="660" height="380" role="img" aria-labelledby="t d">
+  <title id="t">How I work</title>
+  <desc id="d">A loop: research question, think and design the experiment, routine work, interpret the result, back to the question. An AI copilot supports only the routine step.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#333"/>
+    </marker>
+  </defs>
+  <rect width="660" height="380" rx="14" fill="#ffffff" stroke="#d0d0d0"/>
+  <g font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="16" fill="#111" text-anchor="middle">
+    <g fill="#f2f2f2" stroke="#333" stroke-width="1.5">
+      <rect x="40"  y="40"  width="260" height="68" rx="10"/>
+      <rect x="360" y="40"  width="260" height="68" rx="10"/>
+      <rect x="360" y="200" width="260" height="68" rx="10"/>
+      <rect x="40"  y="200" width="260" height="68" rx="10"/>
+    </g>
+    <text x="170" y="80">Research question</text>
+    <text x="490" y="69">Think:</text><text x="490" y="91">design the experiment</text>
+    <text x="490" y="229">Routine:</text><text x="490" y="251">parse, plot, format, draft</text>
+    <text x="170" y="240">Interpret the result</text>
+    <g stroke="#333" stroke-width="1.8" fill="none" marker-end="url(#a)">
+      <path d="M300 74 H356"/>
+      <path d="M490 108 V196"/>
+      <path d="M360 234 H304"/>
+      <path d="M170 200 V112"/>
+    </g>
+    <rect x="410" y="318" width="160" height="42" rx="21" fill="#333"/>
+    <text x="490" y="344" fill="#fff">AI copilot</text>
+    <path d="M490 318 V272" stroke="#333" stroke-width="1.8" stroke-dasharray="5 4" fill="none" marker-end="url(#a)"/>
+    <text x="170" y="320" font-size="14" fill="#555">I make the decisions.</text>
+  </g>
+</svg>
