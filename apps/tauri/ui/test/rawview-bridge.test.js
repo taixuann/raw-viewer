@@ -314,6 +314,160 @@ test("selection broadcasts reach only the loaded view frame", () => {
   assert.equal(spoof.posted.length, 0);
 });
 
+// The viewer UI (main.js) on a small fake DOM. The dropdown behaves as a browser's does:
+// picking the value it already shows fires no change event.
+class FakeElement {
+  constructor(id) {
+    this.id = id || "";
+    this.value = "";
+    this.disabled = false;
+    this.style = {};
+    this.dataset = {};
+    this.children = [];
+    this.parentNode = null;
+    this.classList = { add() {}, remove() {} };
+    this.listeners = {};
+    this.text = "";
+  }
+  get textContent() {
+    return this.text;
+  }
+  set textContent(v) {
+    this.text = String(v);
+    this.children = [];
+  }
+  get firstChild() {
+    return this.children[0] || null;
+  }
+  addEventListener(type, cb) {
+    (this.listeners[type] = this.listeners[type] || []).push(cb);
+  }
+  removeEventListener(type, cb) {
+    this.listeners[type] = (this.listeners[type] || []).filter((x) => x !== cb);
+  }
+  fire(type) {
+    (this.listeners[type] || []).slice().forEach((cb) => cb({ type, target: this }));
+  }
+  pick(value) {
+    if (this.value === value) return;
+    this.value = value;
+    this.fire("change");
+  }
+  appendChild(child) {
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+  removeChild(child) {
+    this.children = this.children.filter((c) => c !== child);
+    return child;
+  }
+  insertBefore(child) {
+    return this.appendChild(child);
+  }
+  removeAttribute() {}
+}
+
+class FakeFrame extends FakeElement {
+  constructor(contentWindow) {
+    super("custom-view-frame");
+    this.contentWindow = contentWindow;
+    this.srcdoc = "";
+  }
+}
+
+const MAIN_SOURCE = fs.readFileSync(path.join(__dirname, "..", "main.js"), "utf8");
+const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+function loadViewerUi(invoke) {
+  const stored = new Map();
+  const storage = {
+    getItem: (k) => (stored.has(k) ? stored.get(k) : null),
+    setItem: (k, v) => stored.set(k, String(v)),
+    removeItem: (k) => stored.delete(k),
+  };
+  const elements = {
+    "core-status": new FakeElement("core-status"),
+    "project-root-input": new FakeElement("project-root-input"),
+    "open-project-btn": new FakeElement("open-project-btn"),
+    "view-switcher": new FakeElement("view-switcher"),
+    "builtin-inventory": new FakeElement("builtin-inventory"),
+    "custom-view-frame": new FakeFrame(fakeWindowTarget()),
+    "plot-pane": new FakeElement("plot-pane"),
+    "plot-meta": new FakeElement("plot-meta"),
+    "plot-svg": new FakeElement("plot-svg"),
+  };
+  elements["custom-view-frame"].parentNode = new FakeElement("viewer");
+  const document = {
+    getElementById: (id) => elements[id] || null,
+    createElement: () => new FakeElement(),
+  };
+  const listeners = [];
+  const win = {
+    addEventListener(type, cb) {
+      if (type === "message") listeners.push(cb);
+    },
+    __TAURI__: { core: { invoke } },
+    localStorage: storage,
+    rawview: {
+      onSelectionChanged() {},
+      selectTraces() {},
+      files: () => Promise.resolve([]),
+    },
+    crypto: require("node:crypto").webcrypto,
+  };
+  const ctx = { window: win, document };
+  vm.createContext(ctx);
+  vm.runInContext(BRIDGE_SOURCE, ctx);
+  // The project is already trusted for this digest, so the view loads on open.
+  win.RawViewBridge.createTrustStore(storage).trust("/p", DIGEST);
+  vm.runInContext(MAIN_SOURCE, ctx);
+  return {
+    elements,
+    deliver(event) {
+      listeners.forEach((cb) => cb(event));
+    },
+  };
+}
+
+test("a lost custom view is rebound when the same view is picked again", async () => {
+  const invoke = async (cmd) => {
+    if (cmd === "core_status") return "ok";
+    if (cmd === "open_project") return { root: "/p", data_root: "" };
+    if (cmd === "list_custom_views") {
+      return [{ id: "probe", title: "Probe", layout: "hybrid", entry: "index.html", project_digest: DIGEST }];
+    }
+    if (cmd === "read_custom_view_asset") return "<p>v</p>";
+    throw new Error("unexpected command " + cmd);
+  };
+  const ui = loadViewerUi(invoke);
+  ui.elements["project-root-input"].value = "/p";
+  ui.elements["open-project-btn"].fire("click");
+  await settle();
+
+  const frame = ui.elements["custom-view-frame"];
+  const oldToken = tokenFrom(frame);
+  ui.deliver({
+    data: { channel: "rawview:bridge", type: "unload", token: oldToken },
+    source: frame.contentWindow,
+  });
+  assert.match(ui.elements["plot-meta"].textContent, /Select it again/, "the user is told to select the view again");
+
+  // The user picks the same view again. The dropdown must report a new value.
+  ui.elements["view-switcher"].pick("probe");
+  await settle();
+  const newToken = tokenFrom(frame);
+  assert.notEqual(newToken, oldToken, "the view is loaded again with a new token");
+
+  const before = frame.contentWindow.posted.length;
+  ui.deliver({
+    data: { channel: "rawview:bridge", type: "request", id: 30, method: "getContext", params: {}, token: newToken },
+    source: frame.contentWindow,
+  });
+  await flush();
+  assert.equal(frame.contentWindow.posted.length - before, 1, "the reconnected view is answered");
+});
+
 test("view frame CSP blocks every network load", () => {
   const { bridge } = loadBridge();
   const csp = bridge.VIEW_FRAME_CSP;

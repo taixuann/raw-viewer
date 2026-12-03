@@ -131,6 +131,16 @@ fn is_os_metadata_name(name: &str) -> bool {
     lower == ".ds_store" || lower == "thumbs.db" || lower == "desktop.ini" || name.starts_with("._")
 }
 
+/// A Windows 8.3 short name such as `_APP~1.JS`: a `~` followed by a digit. Windows resolves
+/// it to the long name, which may be an excluded file, so no path segment may use one. View
+/// files never need such a name, so it is refused on every platform, not only on Windows.
+fn is_short_name_alias(segment: &str) -> bool {
+    segment
+        .as_bytes()
+        .windows(2)
+        .any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit())
+}
+
 fn collect_view_entries(base: &Path, dir: &Path, lines: &mut Vec<String>) -> Result<(), String> {
     for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
@@ -168,6 +178,9 @@ fn read_custom_view_asset(
     // OS metadata is excluded from the trust digest, so it must never reach a view.
     if rel_path.split(['/', '\\']).any(is_os_metadata_name) {
         return Err(format!("OS metadata file is not served: {rel_path}"));
+    }
+    if rel_path.split(['/', '\\']).any(is_short_name_alias) {
+        return Err(format!("8.3 short file name is not served: {rel_path}"));
     }
     let explorer = Explorer::open(Path::new(&root)).map_err(|e| e.to_string())?;
     let bytes = explorer
@@ -309,6 +322,58 @@ mod tests {
                 name.to_string(),
             );
             assert!(result.is_err(), "{name} must not be served, got {result:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn os_metadata_names_match_ignoring_case() {
+        let root = temp_project("upper");
+        let view_dir = root.join(".raw-viewer/views/probe");
+        std::fs::create_dir_all(view_dir.join("assets")).unwrap();
+        std::fs::write(view_dir.join("index.html"), "<p>one</p>").unwrap();
+        let before = custom_views_digest(&root).expect("digest");
+        for name in [".DS_STORE", "THUMBS.DB", "DESKTOP.INI", "._APP.JS"] {
+            std::fs::write(view_dir.join("assets").join(name), "meta").unwrap();
+        }
+        assert_eq!(
+            custom_views_digest(&root).expect("digest"),
+            before,
+            "upper-case OS metadata names are not part of the digest"
+        );
+        for name in [".DS_STORE", "THUMBS.DB", "DESKTOP.INI", "._APP.JS"] {
+            let result = read_custom_view_asset(
+                root.display().to_string(),
+                "probe".to_string(),
+                format!("assets/{name}"),
+            );
+            let err = result.expect_err("upper-case OS metadata must not be served");
+            assert!(
+                err.contains("OS metadata"),
+                "{name} refused as metadata, got {err}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_custom_view_asset_refuses_windows_short_names() {
+        let root = temp_project("short");
+        let view_dir = root.join(".raw-viewer/views/probe");
+        std::fs::create_dir_all(view_dir.join("assets")).unwrap();
+        std::fs::write(view_dir.join("index.html"), "<p>x</p>").unwrap();
+        std::fs::write(view_dir.join("._app.js"), "meta").unwrap();
+        for name in ["_APP~1.JS", "assets/_APP~1.JS", "data~2/index.html"] {
+            let result = read_custom_view_asset(
+                root.display().to_string(),
+                "probe".to_string(),
+                name.to_string(),
+            );
+            let err = result.expect_err("an 8.3 short name must not be served");
+            assert!(
+                err.contains("8.3"),
+                "{name} refused as a short name, got {err}"
+            );
         }
         let _ = std::fs::remove_dir_all(&root);
     }

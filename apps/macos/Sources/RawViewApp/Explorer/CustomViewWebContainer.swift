@@ -83,15 +83,22 @@ struct CustomViewWebContainer: NSViewRepresentable {
     private func loadViewIfNeeded(webView: WKWebView, coordinator: Coordinator) {
         coordinator.schemeHandler?.activeView = view
         let key = "\(projectRoot.path)::\(view.id)::\(view.entryURL.path)"
-        guard coordinator.loadedKey != key else { return }
+        // A load whose trust went stale is loaded again, which re-runs the view digest.
+        let stale = coordinator.schemeHandler?.loadTrust?.state != .trusted
+        guard coordinator.loadedKey != key || stale else { return }
+        let switched = coordinator.loadedKey != key
         coordinator.loadedKey = key
         coordinator.lastNotifiedSelection = nil
         // Trust is checked once per view load or switch: the views are hashed here, and each
         // later request re-checks only the file it asks for.
-        coordinator.schemeHandler?.loadTrust = CustomViewLoadTrust(projectRoot: projectRoot)
+        let trust = CustomViewLoadTrust(projectRoot: projectRoot)
+        coordinator.schemeHandler?.loadTrust = trust
         coordinator.schemeHandler?.onTrustChanged = { [weak coordinator] in
             coordinator?.model?.refreshCustomViewTrust()
         }
+        // The same view still differing from its trust is not reloaded: the model's gate shows
+        // the trust prompt instead, so the load does not repeat.
+        if !switched && trust.state != .trusted { return }
 
         let entryPath = view.manifest.entry.hasPrefix("/")
             ? String(view.manifest.entry.dropFirst())
@@ -139,6 +146,16 @@ struct CustomViewWebContainer: NSViewRepresentable {
                 )!
                 urlSchemeTask.didReceive(response)
                 urlSchemeTask.didReceive(data)
+                urlSchemeTask.didFinish()
+            } catch CustomViewError.notFound(_), CustomViewError.missingEntry(_) {
+                // A plain 404 for this request only. The view stays trusted.
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 404,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: [:]
+                )!
+                urlSchemeTask.didReceive(response)
                 urlSchemeTask.didFinish()
             } catch {
                 if loadTrust.state == .changed {

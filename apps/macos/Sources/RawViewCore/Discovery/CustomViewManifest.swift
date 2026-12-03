@@ -60,6 +60,7 @@ public enum CustomViewError: Error, Equatable, LocalizedError {
     case fileTooLarge(String)
     case ioError(String)
     case metadataFileRefused(String)
+    case notFound(String)
 
     public var errorDescription: String? {
         switch self {
@@ -72,6 +73,7 @@ public enum CustomViewError: Error, Equatable, LocalizedError {
         case .fileTooLarge(let path): return "Custom view file exceeds size limit: \(path)"
         case .ioError(let msg): return msg
         case .metadataFileRefused(let path): return "OS metadata file is not served: \(path)"
+        case .notFound(let path): return "Custom view file not found: \(path)"
         }
     }
 }
@@ -693,15 +695,30 @@ public final class CustomViewLoadTrust: @unchecked Sendable {
         guard state == .trusted else {
             throw CustomViewError.ioError("Custom views are not trusted for this project.")
         }
+        // A missing path fails this request only; the view's trust is not touched.
         let data = try CustomViewDiscovery.loadAsset(viewDirectory: viewDirectory, relativePath: relativePath)
         let key = viewDirectory.lastPathComponent + "/" + relativePath
-        guard let expected = fileDigests[key], expected == CustomViewTrustStore.sha256Hex(data) else {
-            lock.lock()
-            currentState = .changed
-            lock.unlock()
+        guard let expected = fileDigests[key] else {
+            // On a case-insensitive disk, a path that differs only in case from a loaded
+            // path opens the same file. It is not a new file, so only this request is refused.
+            let lowered = key.lowercased()
+            if fileDigests.keys.contains(where: { $0.lowercased() == lowered }) {
+                throw CustomViewError.notFound(relativePath)
+            }
+            markChanged()
+            throw CustomViewError.ioError("This custom view changed since it was loaded. Select it again.")
+        }
+        guard expected == CustomViewTrustStore.sha256Hex(data) else {
+            markChanged()
             throw CustomViewError.ioError("This custom view changed since it was loaded. Select it again.")
         }
         return data
+    }
+
+    private func markChanged() {
+        lock.lock()
+        currentState = .changed
+        lock.unlock()
     }
 }
 

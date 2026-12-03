@@ -261,6 +261,39 @@ final class CustomViewTrustTests: XCTestCase {
         XCTAssertEqual(load.state, .trusted)
     }
 
+    func testCaseVariantRequestDoesNotMarkTheViewChanged() throws {
+        let views = try makeView(in: projectA, body: "<p>one</p>")
+        try FileManager.default.createDirectory(at: views.appendingPathComponent("assets"), withIntermediateDirectories: true)
+        try "v1".write(to: views.appendingPathComponent("assets/app.js"), atomically: true, encoding: .utf8)
+        try CustomViewTrustStore.trust(projectRoot: projectA, globalConfigDir: globalDir)
+        let load = CustomViewLoadTrust(projectRoot: projectA, globalConfigDir: globalDir)
+        try XCTSkipUnless(
+            FileManager.default.fileExists(atPath: views.appendingPathComponent("ASSETS/APP.JS").path),
+            "needs a case-insensitive file system")
+
+        XCTAssertThrowsError(try load.serve(relativePath: "Assets/app.js", viewDirectory: views)) { error in
+            guard case CustomViewError.notFound(_) = error else {
+                return XCTFail("a case variant is refused as not found, got \(error)")
+            }
+        }
+        XCTAssertEqual(load.state, .trusted, "a case variant is not a changed file, so the view stays trusted")
+        XCTAssertEqual(try load.serve(relativePath: "assets/app.js", viewDirectory: views), Data("v1".utf8),
+                       "the view keeps serving its real files after a case-variant request")
+    }
+
+    func testReloadAfterACaseVariantRequestServesAgain() throws {
+        let views = try makeView(in: projectA, body: "<p>one</p>")
+        try FileManager.default.createDirectory(at: views.appendingPathComponent("assets"), withIntermediateDirectories: true)
+        try "v1".write(to: views.appendingPathComponent("assets/app.js"), atomically: true, encoding: .utf8)
+        try CustomViewTrustStore.trust(projectRoot: projectA, globalConfigDir: globalDir)
+        let first = CustomViewLoadTrust(projectRoot: projectA, globalConfigDir: globalDir)
+        _ = try? first.serve(relativePath: "ASSETS/app.js", viewDirectory: views)
+
+        let reload = CustomViewLoadTrust(projectRoot: projectA, globalConfigDir: globalDir)
+        XCTAssertEqual(reload.state, .trusted, "a reload re-runs the digest and starts trusted")
+        XCTAssertEqual(try reload.serve(relativePath: "assets/app.js", viewDirectory: views), Data("v1".utf8))
+    }
+
     private func makeView(in project: URL, body: String) throws -> URL {
         let views = project.appendingPathComponent(".raw-viewer/views/probe", isDirectory: true)
         try FileManager.default.createDirectory(at: views, withIntermediateDirectories: true)

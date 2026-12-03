@@ -128,6 +128,8 @@
     onViewLost: function () {
       // Only a custom view that was on screen can be lost; the built-in inventory has no bridge.
       if (appState.activeViewId && appState.activeViewId !== "__builtin__") {
+        // Clear the dropdown: picking the same view again is then a new value, so change fires.
+        viewSwitcher.value = "";
         plotMeta.textContent =
           "This view reloaded or navigated away. Select it again to reconnect.";
       }
