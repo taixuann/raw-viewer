@@ -315,18 +315,26 @@
     if (!trimmed) return;
     var summary = await invoke("open_project", { root: trimmed });
     var views = [];
+    var skipped = [];
     var listError = "";
     try {
-      views = await invoke("list_custom_views", { root: trimmed });
+      var report = await invoke("list_custom_views_report", { root: trimmed });
+      views = report && Array.isArray(report.views) ? report.views : [];
+      skipped = report && Array.isArray(report.skipped) ? report.skipped : [];
     } catch (err) {
       // A broken custom view must not stop the project from opening; the built-in inventory still works.
       listError = String(err && err.message ? err.message : err);
     }
 
     appState.projectRoot = summary.root || trimmed;
-    appState.customViews = Array.isArray(views) ? views : [];
+    appState.customViews = views;
     if (listError) {
       plotMeta.textContent = "Custom views not loaded: " + listError;
+    } else if (skipped.length > 0) {
+      // Each skipped entry is named with its reason, so a stray file or broken view is visible.
+      plotMeta.textContent =
+        "Skipped custom view entries: " +
+        skipped.map(function (s) { return s.name + " (" + s.reason + ")"; }).join("; ");
     }
 
     var parts = appState.projectRoot.split(/[\\/]+/).filter(Boolean);
