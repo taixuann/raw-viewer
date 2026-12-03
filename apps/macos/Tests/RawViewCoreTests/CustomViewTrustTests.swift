@@ -261,7 +261,7 @@ final class CustomViewTrustTests: XCTestCase {
         XCTAssertEqual(load.state, .trusted)
     }
 
-    func testCaseVariantRequestDoesNotMarkTheViewChanged() throws {
+    func testCaseVariantOfAnUnchangedFileServesItsBytes() throws {
         let views = try makeView(in: projectA, body: "<p>one</p>")
         try FileManager.default.createDirectory(at: views.appendingPathComponent("assets"), withIntermediateDirectories: true)
         try "v1".write(to: views.appendingPathComponent("assets/app.js"), atomically: true, encoding: .utf8)
@@ -271,14 +271,111 @@ final class CustomViewTrustTests: XCTestCase {
             FileManager.default.fileExists(atPath: views.appendingPathComponent("ASSETS/APP.JS").path),
             "needs a case-insensitive file system")
 
-        XCTAssertThrowsError(try load.serve(relativePath: "Assets/app.js", viewDirectory: views)) { error in
-            guard case CustomViewError.notFound(_) = error else {
-                return XCTFail("a case variant is refused as not found, got \(error)")
+        XCTAssertEqual(try load.serve(relativePath: "Assets/app.js", viewDirectory: views), Data("v1".utf8),
+                       "a case variant of an unchanged file serves the same bytes")
+        XCTAssertEqual(load.state, .trusted)
+    }
+
+    func testCaseVariantOfAChangedFileIsDetected() throws {
+        let views = try makeView(in: projectA, body: "<p>one</p>")
+        try FileManager.default.createDirectory(at: views.appendingPathComponent("assets"), withIntermediateDirectories: true)
+        try "v1".write(to: views.appendingPathComponent("assets/app.js"), atomically: true, encoding: .utf8)
+        try CustomViewTrustStore.trust(projectRoot: projectA, globalConfigDir: globalDir)
+        let load = CustomViewLoadTrust(projectRoot: projectA, globalConfigDir: globalDir)
+        try XCTSkipUnless(
+            FileManager.default.fileExists(atPath: views.appendingPathComponent("ASSETS/APP.JS").path),
+            "needs a case-insensitive file system")
+
+        try "v2-EVIL".write(to: views.appendingPathComponent("assets/app.js"), atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try load.serve(relativePath: "ASSETS/APP.JS", viewDirectory: views),
+                             "the changed bytes are not served under a case variant")
+        XCTAssertEqual(load.state, .changed, "the changed file is detected even when requested by a case variant")
+    }
+
+    func testMissingPathIsRefusedWithoutChangingTrust() throws {
+        let views = try makeView(in: projectA, body: "<p>one</p>")
+        try CustomViewTrustStore.trust(projectRoot: projectA, globalConfigDir: globalDir)
+        let load = CustomViewLoadTrust(projectRoot: projectA, globalConfigDir: globalDir)
+        XCTAssertThrowsError(try load.serve(relativePath: "assets/missing.js", viewDirectory: views))
+        XCTAssertEqual(load.state, .trusted, "a path that does not exist is a 404, not a change")
+    }
+
+    /// Requires RAWVIEW_CASE_SENSITIVE_SCRATCH to name a directory on a case-sensitive volume.
+    private func caseSensitiveScratch() throws -> URL {
+        guard let path = ProcessInfo.processInfo.environment["RAWVIEW_CASE_SENSITIVE_SCRATCH"] else {
+            throw XCTSkip("set RAWVIEW_CASE_SENSITIVE_SCRATCH to a directory on a case-sensitive volume")
+        }
+        let dir = URL(fileURLWithPath: path, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let lower = dir.appendingPathComponent("rv-case-probe-\(UUID().uuidString)")
+        try "x".write(to: lower, atomically: true, encoding: .utf8)
+        let upper = dir.appendingPathComponent(lower.lastPathComponent.uppercased())
+        let insensitive = FileManager.default.fileExists(atPath: upper.path)
+        try? FileManager.default.removeItem(at: lower)
+        try XCTSkipIf(insensitive, "RAWVIEW_CASE_SENSITIVE_SCRATCH is on a case-insensitive volume")
+        return dir
+    }
+
+    func testCaseSensitiveNewFileDifferingOnlyInCaseMarksChanged() throws {
+        let scratch = try caseSensitiveScratch()
+        let project = scratch.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let views = try makeView(in: project, body: "<p>one</p>")
+        try FileManager.default.createDirectory(at: views.appendingPathComponent("assets"), withIntermediateDirectories: true)
+        try "same".write(to: views.appendingPathComponent("assets/app.js"), atomically: true, encoding: .utf8)
+        try CustomViewTrustStore.trust(projectRoot: project, globalConfigDir: globalDir)
+        let load = CustomViewLoadTrust(projectRoot: project, globalConfigDir: globalDir)
+
+        // A different file with the same bytes: on this volume it is not the loaded file.
+        try "same".write(to: views.appendingPathComponent("assets/App.js"), atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try load.serve(relativePath: "assets/App.js", viewDirectory: views),
+                             "a new file that differs only in case is not served")
+        XCTAssertEqual(load.state, .changed, "a genuinely new file marks the view changed")
+    }
+
+    func testCaseSensitiveAmbiguousVariantMarksChanged() throws {
+        let scratch = try caseSensitiveScratch()
+        let project = scratch.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let views = try makeView(in: project, body: "<p>one</p>")
+        try FileManager.default.createDirectory(at: views.appendingPathComponent("assets"), withIntermediateDirectories: true)
+        try "one".write(to: views.appendingPathComponent("assets/app.js"), atomically: true, encoding: .utf8)
+        try "two".write(to: views.appendingPathComponent("assets/App.js"), atomically: true, encoding: .utf8)
+        try CustomViewTrustStore.trust(projectRoot: project, globalConfigDir: globalDir)
+        let load = CustomViewLoadTrust(projectRoot: project, globalConfigDir: globalDir)
+        XCTAssertEqual(try load.serve(relativePath: "assets/App.js", viewDirectory: views), Data("two".utf8),
+                       "an exact loaded path is served from its own digest")
+
+        // A third file that matches two loaded paths ignoring case is new, so it is refused.
+        try "three".write(to: views.appendingPathComponent("assets/APP.js"), atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try load.serve(relativePath: "assets/APP.js", viewDirectory: views))
+        XCTAssertEqual(load.state, .changed, "an ambiguous case match is a new file")
+    }
+
+    func testWindowsUnsafeNamesAreRefused() {
+        for rel in [
+            "assets/app.js:evil", "assets/Thumbs.db::$DATA", "assets/app.js.", "assets/app.js ",
+            "CON", "assets/con.js", "NUL.txt", "assets/COM1.css", "lpt9", "AUX.x",
+        ] {
+            XCTAssertThrowsError(try CustomViewDiscovery.validateRelativePath(rel), rel)
+        }
+        for rel in ["assets/Thumbs.db::$DATA", "assets/Thumbs.db.", "assets/desktop.ini "] {
+            XCTAssertThrowsError(try CustomViewDiscovery.validateRelativePath(rel), rel) { error in
+                guard case CustomViewError.metadataFileRefused(_) = error else {
+                    return XCTFail("\(rel) is metadata under its Windows name, got \(error)")
+                }
             }
         }
-        XCTAssertEqual(load.state, .trusted, "a case variant is not a changed file, so the view stays trusted")
-        XCTAssertEqual(try load.serve(relativePath: "assets/app.js", viewDirectory: views), Data("v1".utf8),
-                       "the view keeps serving its real files after a case-variant request")
+    }
+
+    func testNamesThatOnlyLookReservedAreAllowed() {
+        for rel in ["assets/conf.js", "assets/com10.js", "assets/lpt10.txt", "assets/nullish.js", "assets/app.v2.js"] {
+            XCTAssertNoThrow(try CustomViewDiscovery.validateRelativePath(rel), rel)
+        }
+    }
+
+    func testEightThreeShortNameIsRefusedOnMacOSToo() {
+        XCTAssertThrowsError(try CustomViewDiscovery.validateRelativePath("assets/data~1.js"),
+                             "the 8.3 refusal matches the Tauri side")
+        XCTAssertNoThrow(try CustomViewDiscovery.validateRelativePath("assets/data~x.js"))
     }
 
     func testReloadAfterACaseVariantRequestServesAgain() throws {

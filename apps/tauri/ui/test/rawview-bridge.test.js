@@ -468,6 +468,57 @@ test("a lost custom view is rebound when the same view is picked again", async (
   assert.equal(frame.contentWindow.posted.length - before, 1, "the reconnected view is answered");
 });
 
+test("an old view unloading during a switch does not clear the view the user just picked", async () => {
+  let releaseOther = null;
+  const invoke = async (cmd, args) => {
+    if (cmd === "core_status") return "ok";
+    if (cmd === "open_project") return { root: "/p", data_root: "" };
+    if (cmd === "list_custom_views") {
+      return [
+        { id: "probe", title: "Probe", layout: "hybrid", entry: "index.html", project_digest: DIGEST },
+        { id: "other", title: "Other", layout: "hybrid", entry: "index.html", project_digest: DIGEST },
+      ];
+    }
+    if (cmd === "read_custom_view_asset" && args.viewId === "other") {
+      // The second view's HTML arrives only when the test releases it.
+      return new Promise((resolve) => {
+        releaseOther = resolve;
+      });
+    }
+    if (cmd === "read_custom_view_asset") return "<p>v</p>";
+    throw new Error("unexpected command " + cmd);
+  };
+  const ui = loadViewerUi(invoke);
+  ui.elements["project-root-input"].value = "/p";
+  ui.elements["open-project-btn"].fire("click");
+  await settle();
+
+  const frame = ui.elements["custom-view-frame"];
+  const probeToken = tokenFrom(frame);
+
+  // The user picks the other view; its HTML is still loading.
+  ui.elements["view-switcher"].pick("other");
+  await settle();
+  assert.ok(releaseOther, "the switch is waiting for the other view's HTML");
+
+  // The probe view unloads while the switch is in progress.
+  ui.deliver({
+    data: { channel: "rawview:bridge", type: "unload", token: probeToken },
+    source: frame.contentWindow,
+  });
+  assert.equal(ui.elements["view-switcher"].value, "other", "the picked view stays selected");
+  assert.doesNotMatch(
+    ui.elements["plot-meta"].textContent,
+    /Select it again/,
+    "no lost-view notice for the view that is leaving"
+  );
+
+  releaseOther("<p>o</p>");
+  await settle();
+  assert.match(frame.srcdoc, /<p>o<\/p>/, "the other view is loaded");
+  assert.equal(ui.elements["view-switcher"].value, "other", "the selection still matches the loaded view");
+});
+
 test("view frame CSP blocks every network load", () => {
   const { bridge } = loadBridge();
   const csp = bridge.VIEW_FRAME_CSP;

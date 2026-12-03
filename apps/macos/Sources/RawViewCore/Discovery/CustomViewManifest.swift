@@ -60,7 +60,7 @@ public enum CustomViewError: Error, Equatable, LocalizedError {
     case fileTooLarge(String)
     case ioError(String)
     case metadataFileRefused(String)
-    case notFound(String)
+    case refusedName(String)
 
     public var errorDescription: String? {
         switch self {
@@ -73,7 +73,7 @@ public enum CustomViewError: Error, Equatable, LocalizedError {
         case .fileTooLarge(let path): return "Custom view file exceeds size limit: \(path)"
         case .ioError(let msg): return msg
         case .metadataFileRefused(let path): return "OS metadata file is not served: \(path)"
-        case .notFound(let path): return "Custom view file not found: \(path)"
+        case .refusedName(let path): return "File name is not served: \(path)"
         }
     }
 }
@@ -145,11 +145,50 @@ public enum CustomViewDiscovery {
             if comp.isEmpty || comp == "." || comp == ".." {
                 throw CustomViewError.pathEscape(relPath)
             }
-            if CustomViewTrustStore.isOSMetadataName(comp) {
+            // Metadata is checked on the name Windows would resolve the segment to, too.
+            if CustomViewTrustStore.isOSMetadataName(comp) || CustomViewTrustStore.isOSMetadataName(windowsBaseName(comp)) {
                 throw CustomViewError.metadataFileRefused(relPath)
+            }
+            if isRefusedWindowsName(comp) {
+                throw CustomViewError.refusedName(relPath)
             }
         }
         return components
+    }
+
+    /// The name Windows resolves a segment to: an NTFS stream suffix (`:...`) and trailing dots
+    /// and spaces are dropped. `Thumbs.db::$DATA` and `Thumbs.db.` both resolve to `Thumbs.db`.
+    static func windowsBaseName(_ segment: String) -> String {
+        var name = String(segment.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+        while name.hasSuffix(".") || name.hasSuffix(" ") {
+            name.removeLast()
+        }
+        return name
+    }
+
+    private static let reservedWindowsNames: Set<String> = {
+        var names: Set<String> = ["CON", "PRN", "AUX", "NUL"]
+        for n in 1...9 {
+            names.insert("COM\(n)")
+            names.insert("LPT\(n)")
+        }
+        return names
+    }()
+
+    /// Segments Windows refuses or aliases, refused on every platform so the apps agree: a `:`
+    /// (NTFS streams), a trailing dot or space, a reserved device name with or without an
+    /// extension, and an 8.3 short name (`~` followed by a digit, such as `_APP~1.JS`).
+    static func isRefusedWindowsName(_ segment: String) -> Bool {
+        if segment.contains(":") || segment.hasSuffix(".") || segment.hasSuffix(" ") {
+            return true
+        }
+        let stem = String(segment.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+        if reservedWindowsNames.contains(stem.uppercased()) {
+            return true
+        }
+        return zip(segment, segment.dropFirst()).contains { first, second in
+            first == "~" && ("0"..."9").contains(second)
+        }
     }
 
     /// Discovers valid custom views under `<projectRoot>/.raw-viewer/views/<id>/`.
@@ -695,24 +734,44 @@ public final class CustomViewLoadTrust: @unchecked Sendable {
         guard state == .trusted else {
             throw CustomViewError.ioError("Custom views are not trusted for this project.")
         }
-        // A missing path fails this request only; the view's trust is not touched.
+        // A path that does not exist fails this request only; the view's trust is not touched.
         let data = try CustomViewDiscovery.loadAsset(viewDirectory: viewDirectory, relativePath: relativePath)
-        let key = viewDirectory.lastPathComponent + "/" + relativePath
-        guard let expected = fileDigests[key] else {
-            // On a case-insensitive disk, a path that differs only in case from a loaded
-            // path opens the same file. It is not a new file, so only this request is refused.
+        let viewName = viewDirectory.lastPathComponent
+        let key = viewName + "/" + relativePath
+        let expected: String
+        if let exact = fileDigests[key] {
+            expected = exact
+        } else {
+            // Not byte-equal to a loaded path. It is that loaded file only when exactly one loaded
+            // path matches ignoring case and both names open the same file (device and inode).
+            // Any other file that opens is a new file, and a new file marks the view changed.
             let lowered = key.lowercased()
-            if fileDigests.keys.contains(where: { $0.lowercased() == lowered }) {
-                throw CustomViewError.notFound(relativePath)
+            let matches = fileDigests.keys.filter { $0.lowercased() == lowered }
+            let loadedRelative = matches.count == 1 ? String(matches[0].dropFirst(viewName.count + 1)) : nil
+            guard let loadedRelative,
+                  let digest = fileDigests[viewName + "/" + loadedRelative],
+                  Self.isSameFile(
+                      viewDirectory.appendingPathComponent(relativePath).path,
+                      viewDirectory.appendingPathComponent(loadedRelative).path)
+            else {
+                markChanged()
+                throw CustomViewError.ioError("This custom view changed since it was loaded. Select it again.")
             }
-            markChanged()
-            throw CustomViewError.ioError("This custom view changed since it was loaded. Select it again.")
+            expected = digest
         }
         guard expected == CustomViewTrustStore.sha256Hex(data) else {
             markChanged()
             throw CustomViewError.ioError("This custom view changed since it was loaded. Select it again.")
         }
         return data
+    }
+
+    /// True when both paths name the same file (same device and inode).
+    private static func isSameFile(_ a: String, _ b: String) -> Bool {
+        var infoA = stat()
+        var infoB = stat()
+        guard stat(a, &infoA) == 0, stat(b, &infoB) == 0 else { return false }
+        return infoA.st_dev == infoB.st_dev && infoA.st_ino == infoB.st_ino
     }
 
     private func markChanged() {

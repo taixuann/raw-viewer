@@ -123,11 +123,17 @@
     }
   }
 
+  // The custom view the bridge is bound to, set when its HTML is handed to the frame.
+  var boundViewId = null;
+
   bridge.configure({
     onPlotRequest: updatePlotForPaths,
     onViewLost: function () {
-      // Only a custom view that was on screen can be lost; the built-in inventory has no bridge.
-      if (appState.activeViewId && appState.activeViewId !== "__builtin__") {
+      var lostViewId = boundViewId;
+      boundViewId = null;
+      // A view that is still loading when the old one unloads is not lost: the user has
+      // already picked another view, and the selection must stay on it.
+      if (lostViewId && lostViewId !== "__builtin__" && viewSwitcher.value === lostViewId) {
         // Clear the dropdown: picking the same view again is then a new value, so change fires.
         viewSwitcher.value = "";
         plotMeta.textContent =
@@ -218,6 +224,7 @@
   async function switchView(viewId) {
     appState.activeViewId = viewId;
     if (viewId === "__builtin__") {
+      boundViewId = null;
       customViewFrame.style.display = "none";
       customViewFrame.removeAttribute("srcdoc");
       inventoryListEl.style.display = "block";
@@ -262,6 +269,7 @@
       viewId: view.id,
       relPath: view.entry || "index.html",
     });
+    boundViewId = view.id;
     bridge.loadViewFrame(customViewFrame, html);
   }
 

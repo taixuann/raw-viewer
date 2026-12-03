@@ -147,7 +147,7 @@ struct CustomViewWebContainer: NSViewRepresentable {
                 urlSchemeTask.didReceive(response)
                 urlSchemeTask.didReceive(data)
                 urlSchemeTask.didFinish()
-            } catch CustomViewError.notFound(_), CustomViewError.missingEntry(_) {
+            } catch CustomViewError.missingEntry(_) {
                 // A plain 404 for this request only. The view stays trusted.
                 let response = HTTPURLResponse(
                     url: url,

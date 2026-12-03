@@ -141,6 +141,34 @@ fn is_short_name_alias(segment: &str) -> bool {
         .any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit())
 }
 
+/// The name Windows resolves a segment to: an NTFS stream suffix (`:...`) and trailing dots and
+/// spaces are dropped. `Thumbs.db::$DATA` and `Thumbs.db.` both resolve to `Thumbs.db`.
+fn windows_base_name(segment: &str) -> &str {
+    segment
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(['.', ' '])
+}
+
+/// Segments Windows refuses or aliases, with the same rules as the Swift validator: a `:`, a
+/// trailing dot or space, or a reserved device name (CON, PRN, AUX, NUL, COM1-9, LPT1-9) with
+/// or without an extension.
+fn is_windows_unsafe_name(segment: &str) -> bool {
+    // `.` and `..` are navigation, refused by the traversal check, not by this rule.
+    if segment == "." || segment == ".." {
+        return false;
+    }
+    if segment.contains(':') || segment.ends_with('.') || segment.ends_with(' ') {
+        return true;
+    }
+    let stem = segment.split('.').next().unwrap_or("").to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+}
+
 fn collect_view_entries(base: &Path, dir: &Path, lines: &mut Vec<String>) -> Result<(), String> {
     for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
@@ -175,12 +203,20 @@ fn read_custom_view_asset(
     view_id: String,
     rel_path: String,
 ) -> Result<String, String> {
-    // OS metadata is excluded from the trust digest, so it must never reach a view.
-    if rel_path.split(['/', '\\']).any(is_os_metadata_name) {
+    let segments: Vec<&str> = rel_path.split(['/', '\\']).collect();
+    // OS metadata is excluded from the trust digest, so it must never reach a view. Each segment is
+    // checked as written and as Windows would resolve it.
+    if segments
+        .iter()
+        .any(|s| is_os_metadata_name(s) || is_os_metadata_name(windows_base_name(s)))
+    {
         return Err(format!("OS metadata file is not served: {rel_path}"));
     }
-    if rel_path.split(['/', '\\']).any(is_short_name_alias) {
+    if segments.iter().any(|s| is_short_name_alias(s)) {
         return Err(format!("8.3 short file name is not served: {rel_path}"));
+    }
+    if segments.iter().any(|s| is_windows_unsafe_name(s)) {
+        return Err(format!("file name is not served on Windows: {rel_path}"));
     }
     let explorer = Explorer::open(Path::new(&root)).map_err(|e| e.to_string())?;
     let bytes = explorer
@@ -373,6 +409,80 @@ mod tests {
             assert!(
                 err.contains("8.3"),
                 "{name} refused as a short name, got {err}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn windows_fixture(tag: &str) -> std::path::PathBuf {
+        let root = temp_project(tag);
+        let view_dir = root.join(".raw-viewer/views/probe");
+        std::fs::create_dir_all(view_dir.join("assets")).unwrap();
+        std::fs::write(root.join(".raw-viewer/config.yaml"), "schema_version: 1\n").unwrap();
+        std::fs::write(
+            view_dir.join("view.yaml"),
+            "schema_version: 1\nid: probe\ntitle: \"Probe\"\nlayout: \"hybrid\"\n",
+        )
+        .unwrap();
+        std::fs::write(view_dir.join("index.html"), "<p>x</p>").unwrap();
+        root
+    }
+
+    #[test]
+    fn read_custom_view_asset_refuses_windows_unsafe_names() {
+        let root = windows_fixture("winnames");
+        let root_str = root.display().to_string();
+        for name in [
+            "assets/app.js:evil",
+            "assets/app.js.",
+            "assets/app.js ",
+            "CON",
+            "assets/con.js",
+            "NUL.txt",
+            "assets/COM1.css",
+            "lpt9",
+            "AUX.x",
+        ] {
+            let err =
+                read_custom_view_asset(root_str.clone(), "probe".to_string(), name.to_string())
+                    .expect_err(name);
+            assert!(
+                err.contains("not served"),
+                "{name} must be refused, got {err}"
+            );
+        }
+        for name in [
+            "assets/Thumbs.db::$DATA",
+            "Thumbs.db.",
+            "assets/desktop.ini ",
+            "assets/._app.js::$DATA",
+        ] {
+            let err =
+                read_custom_view_asset(root_str.clone(), "probe".to_string(), name.to_string())
+                    .expect_err(name);
+            assert!(
+                err.contains("OS metadata"),
+                "{name} is metadata under its Windows name, got {err}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_custom_view_asset_serves_names_that_only_look_reserved() {
+        let root = windows_fixture("reservedlook");
+        let view_dir = root.join(".raw-viewer/views/probe");
+        for name in ["conf.js", "com10.js", "nullish.js", "app.v2.js"] {
+            std::fs::write(view_dir.join("assets").join(name), "ok").unwrap();
+            let result = read_custom_view_asset(
+                root.display().to_string(),
+                "probe".to_string(),
+                format!("assets/{name}"),
+            );
+            assert_eq!(
+                result.as_deref(),
+                Ok("ok"),
+                "{name} is an ordinary file name"
             );
         }
         let _ = std::fs::remove_dir_all(&root);
