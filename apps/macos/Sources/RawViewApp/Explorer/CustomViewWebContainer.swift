@@ -3,6 +3,33 @@ import SwiftUI
 import WebKit
 import RawViewCore
 
+/// Shown in place of custom views until the user trusts this project.
+struct CustomViewTrustPrompt: View {
+    let projectName: String
+    let onTrust: () -> Void
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "lock.shield")
+                .font(.system(size: 28))
+                .foregroundStyle(.secondary)
+            Text("Custom views are off for \(projectName)")
+                .font(.headline)
+            Text("A project's view code can run and send data over the network. Trust this project to run its custom views. You are asked once, and the choice is remembered for this project.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 420)
+            Button("Trust Project") {
+                onTrust()
+            }
+            .keyboardShortcut(.defaultAction)
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
 struct CustomViewWebContainer: NSViewRepresentable {
     let view: DiscoveredCustomView
     let projectRoot: URL
@@ -87,12 +114,17 @@ struct CustomViewWebContainer: NSViewRepresentable {
             do {
                 let data = try CustomViewDiscovery.loadAsset(viewDirectory: view.directoryURL, relativePath: relPath)
                 let mime = Self.mimeType(forPath: relPath)
-                let response = URLResponse(
+                // Every view document carries the no-network CSP as a response header.
+                let response = HTTPURLResponse(
                     url: url,
-                    mimeType: mime,
-                    expectedContentLength: data.count,
-                    textEncodingName: mime.hasPrefix("text/") || mime == "application/javascript" || mime == "application/json" || mime == "image/svg+xml" ? "utf-8" : nil
-                )
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: [
+                        "Content-Type": mime,
+                        "Content-Length": String(data.count),
+                        "Content-Security-Policy": CustomViewTrustStore.viewContentSecurityPolicy,
+                    ]
+                )!
                 urlSchemeTask.didReceive(response)
                 urlSchemeTask.didReceive(data)
                 urlSchemeTask.didFinish()

@@ -471,6 +471,19 @@ final class RawViewModel: ObservableObject {
         }
     }
 
+    /// True once the user has trusted the open project. Until then its custom views do not load.
+    var isCustomViewProjectTrusted: Bool {
+        guard let project else { return false }
+        return CustomViewTrustStore.isTrusted(projectRoot: project.root)
+    }
+
+    /// Records the user's trust for the open project. A write failure leaves the project untrusted.
+    func trustOpenProjectCustomViews() {
+        guard let project else { return }
+        try? CustomViewTrustStore.trust(projectRoot: project.root)
+        objectWillChange.send()
+    }
+
     func customViewFilesJSON() throws -> String {
         let grammar = explorerCatalog?.activeGrammar ?? explorerCatalog?.grammars.first
         let items = CustomViewBridgeHelper.buildFileItems(
@@ -1975,7 +1988,11 @@ struct RawViewShell: View {
                 VStack(spacing: 0) {
                     customViewHeader(customView)
                     Divider()
-                    if customView.manifest.layout == .full {
+                    if !model.isCustomViewProjectTrusted {
+                        CustomViewTrustPrompt(projectName: project.root.lastPathComponent) {
+                            model.trustOpenProjectCustomViews()
+                        }
+                    } else if customView.manifest.layout == .full {
                         CustomViewWebContainer(
                             view: customView,
                             projectRoot: project.root,

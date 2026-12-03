@@ -464,3 +464,66 @@ public enum CustomViewBridgeHelper {
         }
     }
 }
+
+/// Per-user trust for a project's custom views. The record lives in the app's
+/// global config directory, never in the project folder, so a project cannot
+/// trust itself.
+public enum CustomViewTrustStore {
+    public static let fileName = "custom-view-trust.json"
+
+    /// Content-Security-Policy for custom view documents. View code gets no
+    /// network: no fetch, XHR, WebSocket, or external image, style, font,
+    /// media, frame, or worker loads. Only the view's own `rawview-view:` origin
+    /// may load local files. Policies intersect, so view code cannot loosen this.
+    public static let viewContentSecurityPolicy = [
+        "default-src 'none'",
+        "script-src 'self' 'unsafe-inline' rawview-view:",
+        "style-src 'self' 'unsafe-inline' rawview-view:",
+        "img-src 'self' data: blob: rawview-view:",
+        "font-src 'self' data: rawview-view:",
+        "media-src 'self' data: blob: rawview-view:",
+        "connect-src 'none'",
+        "frame-src 'none'",
+        "worker-src 'none'",
+        "form-action 'none'",
+        "base-uri 'none'",
+    ].joined(separator: "; ")
+
+    /// `<globalConfigDir>/custom-view-trust.json`
+    public static func trustFileURL(globalConfigDir: URL? = nil) -> URL {
+        let dir = globalConfigDir ?? GlobalPathResolver.resolveGlobalConfigDirectory()
+        return dir.appendingPathComponent(fileName)
+    }
+
+    /// Canonical key for a project root: standardized path with symlinks resolved.
+    public static func key(projectRoot: URL) -> String {
+        projectRoot.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    public static func isTrusted(projectRoot: URL, globalConfigDir: URL? = nil) -> Bool {
+        loadTrusted(globalConfigDir: globalConfigDir).contains(key(projectRoot: projectRoot))
+    }
+
+    public static func trust(projectRoot: URL, globalConfigDir: URL? = nil) throws {
+        var trusted = loadTrusted(globalConfigDir: globalConfigDir)
+        let k = key(projectRoot: projectRoot)
+        guard !trusted.contains(k) else { return }
+        trusted.append(k)
+        let fileURL = trustFileURL(globalConfigDir: globalConfigDir)
+        try FileManager.default.createDirectory(
+            at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let data = try JSONSerialization.data(withJSONObject: ["trusted": trusted.sorted()], options: [.sortedKeys])
+        try data.write(to: fileURL, options: .atomic)
+    }
+
+    /// Unreadable or malformed records count as untrusted.
+    static func loadTrusted(globalConfigDir: URL?) -> [String] {
+        let fileURL = trustFileURL(globalConfigDir: globalConfigDir)
+        guard let data = try? Data(contentsOf: fileURL),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = root["trusted"] as? [String] else {
+            return []
+        }
+        return list
+    }
+}

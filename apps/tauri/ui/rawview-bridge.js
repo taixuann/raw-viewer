@@ -227,8 +227,11 @@
       onSelectionChanged: onSelectionChanged,
     });
 
+    // Only the one registered view frame may talk to the bridge. Any other
+    // window (a spoofed message from another frame or window) is ignored.
     function registerIframe(iframeEl) {
       if (iframeEl && iframeEl.contentWindow) {
+        iframeTargets.clear();
         iframeTargets.add(iframeEl.contentWindow);
       }
     }
@@ -240,8 +243,8 @@
         if (!msg || msg.channel !== BRIDGE_CHANNEL || msg.type !== "request") {
           return;
         }
-        if (event.source) {
-          iframeTargets.add(event.source);
+        if (!event.source || !iframeTargets.has(event.source)) {
+          return;
         }
         var id = msg.id;
         var method = msg.method;
@@ -344,20 +347,80 @@
     );
   }
 
+  // View code gets no network at all: no fetch, XHR, WebSocket, or external
+  // image, style, font, frame, or worker loads. Inline script stays allowed so
+  // the view can run, and the bridge talks to the parent with postMessage only.
+  // Meta CSP policies only intersect, so view code cannot loosen this tag.
+  var VIEW_FRAME_CSP =
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
+    "img-src data: blob:; font-src data:; media-src data: blob:; " +
+    "connect-src 'none'; frame-src 'none'; worker-src 'none'; " +
+    "form-action 'none'; base-uri 'none'";
+
+  function createViewFrameCspTag() {
+    return (
+      '<meta http-equiv="Content-Security-Policy" content="' +
+      VIEW_FRAME_CSP +
+      '">'
+    );
+  }
+
+  // Per-user trust for custom-view projects. The caller passes the storage
+  // (localStorage in the app), so the record never lives in the project folder.
+  function canonicalizeRoot(root) {
+    var s = String(root == null ? "" : root).trim();
+    var stripped = s.replace(/[\\/]+$/, "");
+    return stripped.length > 0 ? stripped : s;
+  }
+
+  function createTrustStore(storage, key) {
+    var storageKey = key || "rawview.trustedProjects";
+
+    function read() {
+      try {
+        var parsed = JSON.parse(storage.getItem(storageKey) || "[]");
+        return Array.isArray(parsed)
+          ? parsed.filter(function (x) {
+              return typeof x === "string";
+            })
+          : [];
+      } catch (_err) {
+        return [];
+      }
+    }
+
+    return Object.freeze({
+      isTrusted: function (root) {
+        var c = canonicalizeRoot(root);
+        return c.length > 0 && read().indexOf(c) !== -1;
+      },
+      trust: function (root) {
+        var c = canonicalizeRoot(root);
+        if (!c) {
+          throw new Error("A project root is required to trust a project");
+        }
+        var list = read();
+        if (list.indexOf(c) === -1) {
+          list.push(c);
+          storage.setItem(storageKey, JSON.stringify(list));
+        }
+      },
+    });
+  }
+
+  // The CSP tag always comes first in a fresh head. Editing the view's own
+  // <head> would let a comment such as "<!--<head>-->" move the policy out of
+  // effect, so the view markup is only ever placed inside <body>.
   function injectBridgeIntoHtml(html) {
-    var scriptTag = createIframeBootstrapScript();
     var source = String(html || "");
-    if (/<head[^>]*>/i.test(source)) {
-      return source.replace(/<head[^>]*>/i, function (match) {
-        return match + scriptTag;
-      });
-    }
-    if (/<html[^>]*>/i.test(source)) {
-      return source.replace(/<html[^>]*>/i, function (match) {
-        return match + "<head>" + scriptTag + "</head>";
-      });
-    }
-    return scriptTag + source;
+    return (
+      "<!doctype html><html><head>" +
+      createViewFrameCspTag() +
+      createIframeBootstrapScript() +
+      "</head><body>" +
+      source +
+      "</body></html>"
+    );
   }
 
   var defaultBridge = createRawViewBridge();
@@ -370,6 +433,9 @@
     createRawViewBridge: createRawViewBridge,
     createIframeBootstrapScript: createIframeBootstrapScript,
     injectBridgeIntoHtml: injectBridgeIntoHtml,
+    createTrustStore: createTrustStore,
+    canonicalizeRoot: canonicalizeRoot,
+    VIEW_FRAME_CSP: VIEW_FRAME_CSP,
     defaultBridge: defaultBridge,
   });
 })(typeof window !== "undefined" ? window : globalThis);
