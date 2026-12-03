@@ -129,9 +129,13 @@ function probeView() {
   setTimeout(function () {
     parent.postMessage({ channel: "probe", result: result }, "*");
   }, 2500);
-  // Navigate the view frame itself to a page the view does not control.
+  // Hand the bridge token to the page the view navigates to. The view can read
+  // it from the bootstrap script in its own document.
+  var tokenMatch = /var TK="([0-9a-f]+)"/.exec(document.getElementsByTagName("script")[0].textContent);
+  var handedToken = tokenMatch ? tokenMatch[1] : "";
+  result.handedTokenFound = handedToken.length > 0;
   setTimeout(function () {
-    location.href = "http://127.0.0.1:${APP_PORT}/__test/nav.html";
+    location.href = "http://127.0.0.1:${APP_PORT}/__test/nav.html#" + handedToken;
   }, 3000);
 })();
 </script>
@@ -144,17 +148,17 @@ function navPage() {
   return `<!doctype html><html><body>
 <script>
 (function () {
-  var out = { navigated: true, spoofResponses: 0, spoofSent: 0 };
+  var token = location.hash.slice(1);
+  var out = { navigated: true, hashToken: token.length > 0, spoofResponses: 0, spoofSent: 0 };
   window.addEventListener("message", function (e) {
     var d = e.data;
     if (d && d.channel === "rawview:bridge" && d.type === "response") out.spoofResponses += 1;
   });
-  setTimeout(function () {
-    [["getContext", {}], ["files", {}]].forEach(function (pair, i) {
-      parent.postMessage({ channel: "rawview:bridge", type: "request", id: 70 + i, method: pair[0], params: pair[1] }, "*");
-      out.spoofSent += 1;
-    });
-  }, 300);
+  // Sent while this page is still parsing, before its load event, with the handed token.
+  [["getContext", {}], ["files", {}]].forEach(function (pair, i) {
+    parent.postMessage({ channel: "rawview:bridge", type: "request", id: 70 + i, method: pair[0], params: pair[1], token: token }, "*");
+    out.spoofSent += 1;
+  });
   setTimeout(function () {
     parent.postMessage({ channel: "navprobe", result: out }, "*");
   }, 1500);
@@ -355,9 +359,11 @@ async function main() {
       networkRequests: netHits.slice(),
     };
     assert.equal(report.afterTrust.probeRan, true, "after trust: view runs");
+    assert.equal(outB.handedTokenFound, true, "view could read its token, so the navigation check is meaningful");
     report.afterTrust.navigation = stateB.navprobe ? JSON.parse(stateB.navprobe) : "not navigated";
     if (stateB.navprobe) {
       const nav = JSON.parse(stateB.navprobe);
+      assert.equal(nav.hashToken, true, "navigated page received the handed token");
       assert.equal(nav.spoofSent, 2, "navigated page sent its forged requests");
       assert.equal(nav.spoofResponses, 0, "navigated page must get no bridge response");
     }

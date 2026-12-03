@@ -195,6 +195,56 @@ test("after the frame navigates away, the navigated page gets no bridge access",
   assert.equal(viewWin.posted.length, 0, "selection is not broadcast to a navigated page");
 });
 
+test("the first navigation ends the bridge: a token handed to the next page gets nothing", async () => {
+  const { bridge, deliver } = loadBridge();
+  const viewWin = fakeWindowTarget();
+  const frame = fakeFrame(viewWin);
+  bridge.defaultBridge.loadViewFrame(frame, "<p>v</p>");
+  const token = tokenFrom(frame);
+
+  // The view document reports it is being left, before the next page exists.
+  deliver({
+    data: { channel: "rawview:bridge", type: "unload", token },
+    source: viewWin,
+  });
+  // The view handed its token to the page it navigated to. That page's request gets nothing.
+  deliver({
+    data: { channel: "rawview:bridge", type: "request", id: 7, method: "getContext", params: {}, token },
+    source: viewWin,
+  });
+  await flush();
+  assert.equal(viewWin.posted.length, 0, "no response after the first navigation");
+
+  bridge.defaultBridge.setContext({ selectedPaths: ["a.csv"] });
+  assert.equal(viewWin.posted.length, 0, "no selection broadcast after the first navigation");
+});
+
+test("an unload carrying a stale token does not drop the current view", async () => {
+  const { bridge, deliver } = loadBridge();
+  const viewWin = fakeWindowTarget();
+  const frame = fakeFrame(viewWin);
+  bridge.defaultBridge.loadViewFrame(frame, "<p>v</p>");
+  const token = tokenFrom(frame);
+
+  deliver({
+    data: { channel: "rawview:bridge", type: "unload", token: "ffffffffffffffffffffffffffffffff" },
+    source: viewWin,
+  });
+  deliver({
+    data: { channel: "rawview:bridge", type: "request", id: 8, method: "getContext", params: {}, token },
+    source: viewWin,
+  });
+  await flush();
+  assert.equal(viewWin.posted.length, 1, "the live view is still answered");
+});
+
+test("the view bootstrap reports its own unload before it is left", () => {
+  const { bridge } = loadBridge();
+  const out = bridge.injectBridgeIntoHtml("<p>v</p>", TOKEN);
+  assert.match(out, /pagehide/, "bootstrap listens for pagehide");
+  assert.match(out, /type:'unload'/, "bootstrap reports unload to the parent");
+});
+
 test("the view's own load does not drop the bridge", async () => {
   const { bridge, deliver } = loadBridge();
   const viewWin = fakeWindowTarget();

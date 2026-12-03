@@ -123,9 +123,20 @@ fn custom_views_digest(root: &Path) -> Result<String, String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// OS and hidden metadata entries are not part of the digest, on either platform:
+/// names starting with a dot, plus Thumbs.db and desktop.ini.
+fn is_ignored_view_entry(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    name.starts_with('.') || lower == "thumbs.db" || lower == "desktop.ini"
+}
+
 fn collect_view_entries(base: &Path, dir: &Path, lines: &mut Vec<String>) -> Result<(), String> {
     for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
-        let path = entry.map_err(|e| e.to_string())?.path();
+        let entry = entry.map_err(|e| e.to_string())?;
+        if is_ignored_view_entry(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
+        let path = entry.path();
         let rel = path
             .strip_prefix(base)
             .map_err(|e| e.to_string())?
@@ -222,6 +233,31 @@ mod tests {
         let added = custom_views_digest(&root).expect("digest");
         assert_ne!(added, edited, "adding an asset changes the digest");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn custom_views_digest_ignores_os_metadata_files() {
+        let root = temp_project("metadata");
+        let view_dir = root.join(".raw-viewer/views/probe");
+        std::fs::create_dir_all(view_dir.join("assets")).unwrap();
+        std::fs::write(view_dir.join("index.html"), "<p>one</p>").unwrap();
+        let before = custom_views_digest(&root).expect("digest");
+        for name in [".DS_Store", "Thumbs.db", "desktop.ini", ".hidden-note"] {
+            std::fs::write(view_dir.join(name), "meta").unwrap();
+            std::fs::write(view_dir.join("assets").join(name), "meta").unwrap();
+        }
+        assert_eq!(
+            custom_views_digest(&root).expect("digest"),
+            before,
+            "OS and hidden metadata files are not part of the digest"
+        );
+        std::fs::write(view_dir.join("index.html"), "<p>two</p>").unwrap();
+        assert_ne!(
+            custom_views_digest(&root).expect("digest"),
+            before,
+            "a real view file still changes the digest"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

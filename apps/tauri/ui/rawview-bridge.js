@@ -70,6 +70,7 @@
     // that its markup was loaded with, and a load listener. Null when no view
     // is loaded or the frame has navigated away from the view.
     var viewFrame = null;
+    var detachLoadListener = null;
     var onSelectionUpdate =
       typeof opts.onSelectionUpdate === "function"
         ? opts.onSelectionUpdate
@@ -240,8 +241,9 @@
         throw new Error("A view frame is required");
       }
       var token = createToken();
-      if (viewFrame && viewFrame.onLoad && viewFrame.element.removeEventListener) {
-        viewFrame.element.removeEventListener("load", viewFrame.onLoad);
+      if (detachLoadListener) {
+        detachLoadListener();
+        detachLoadListener = null;
       }
       var frame = { element: iframeEl, token: token, loaded: false, onLoad: null };
       frame.onLoad = function () {
@@ -250,13 +252,17 @@
           frame.loaded = true;
           return;
         }
-        // Any later load means the frame navigated away from the view.
+        // Backstop: a later load means the frame navigated. The primary drop is the
+        // view's own unload message, which comes at the first navigation.
         if (viewFrame === frame) {
           viewFrame = null;
         }
       };
       if (typeof iframeEl.addEventListener === "function") {
         iframeEl.addEventListener("load", frame.onLoad);
+        detachLoadListener = function () {
+          iframeEl.removeEventListener("load", frame.onLoad);
+        };
       }
       viewFrame = frame;
       iframeEl.srcdoc = injectBridgeIntoHtml(html, token);
@@ -279,6 +285,14 @@
       var win = targetWindow || global;
       win.addEventListener("message", async function (event) {
         var msg = event && event.data;
+        if (msg && msg.channel === BRIDGE_CHANNEL && msg.type === "unload") {
+          // The view document is being left, so this is the first navigation. Its
+          // token stops working now, before any page the view navigated to can use it.
+          if (isFromViewFrame(event, msg)) {
+            viewFrame = null;
+          }
+          return;
+        }
         if (!msg || msg.channel !== BRIDGE_CHANNEL || msg.type !== "request") {
           return;
         }
@@ -391,6 +405,7 @@
       "var arr=Array.isArray(d.paths)?d.paths:[];" +
       "listeners.forEach(function(cb){try{cb(arr);}catch(_e){}});" +
       "}});" +
+      "window.addEventListener('pagehide',function(){try{window.parent.postMessage({channel:CH,type:'unload',token:TK},'*');}catch(_e){}});" +
       "window.rawview=Object.freeze({" +
       "files:function(){return call('files',{});}," +
       "readTrace:function(path){return call('readTrace',{path:path});}," +

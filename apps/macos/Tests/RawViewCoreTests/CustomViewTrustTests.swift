@@ -132,6 +132,50 @@ final class CustomViewTrustTests: XCTestCase {
         XCTAssertEqual(a, b)
     }
 
+    func testOSMetadataFilesDoNotChangeTheDigest() throws {
+        let views = try makeView(in: projectA, body: "<p>one</p>")
+        try FileManager.default.createDirectory(at: views.appendingPathComponent("assets"), withIntermediateDirectories: true)
+        let before = try CustomViewTrustStore.viewDigest(projectRoot: projectA)
+        for name in [".DS_Store", "Thumbs.db", "desktop.ini", ".hidden-note"] {
+            try "meta".write(to: views.appendingPathComponent(name), atomically: true, encoding: .utf8)
+            try "meta".write(to: views.appendingPathComponent("assets/\(name)"), atomically: true, encoding: .utf8)
+        }
+        XCTAssertEqual(try CustomViewTrustStore.viewDigest(projectRoot: projectA), before,
+                       "OS and hidden metadata files are not part of the digest")
+    }
+
+    func testRealViewFileStillChangesTheDigestWithMetadataPresent() throws {
+        let views = try makeView(in: projectA, body: "<p>one</p>")
+        try "meta".write(to: views.appendingPathComponent(".DS_Store"), atomically: true, encoding: .utf8)
+        let before = try CustomViewTrustStore.viewDigest(projectRoot: projectA)
+        try "<p>two</p>".write(to: views.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
+        XCTAssertNotEqual(try CustomViewTrustStore.viewDigest(projectRoot: projectA), before)
+    }
+
+    func testOneDigestPerViewLoadNotPerRequest() throws {
+        _ = try makeView(in: projectA, body: "<p>one</p>")
+        try CustomViewTrustStore.trust(projectRoot: projectA, globalConfigDir: globalDir)
+        let before = CustomViewTrustStore.digestComputationCount
+        let load = CustomViewLoadTrust(projectRoot: projectA, globalConfigDir: globalDir)
+        XCTAssertEqual(load.state, .trusted)
+        for _ in 0..<200 {
+            XCTAssertTrue(load.allowsRequests)
+        }
+        XCTAssertEqual(CustomViewTrustStore.digestComputationCount - before, 1,
+                       "the views are hashed once per load, not once per request")
+    }
+
+    func testChangeBetweenLoadsIsCaughtAtTheNextLoad() throws {
+        let views = try makeView(in: projectA, body: "<p>one</p>")
+        try CustomViewTrustStore.trust(projectRoot: projectA, globalConfigDir: globalDir)
+        XCTAssertTrue(CustomViewLoadTrust(projectRoot: projectA, globalConfigDir: globalDir).allowsRequests)
+
+        try "<p>two</p>".write(to: views.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
+        let next = CustomViewLoadTrust(projectRoot: projectA, globalConfigDir: globalDir)
+        XCTAssertEqual(next.state, .changed, "a file changed between loads is seen at the next load")
+        XCTAssertFalse(next.allowsRequests)
+    }
+
     private func makeView(in project: URL, body: String) throws -> URL {
         let views = project.appendingPathComponent(".raw-viewer/views/probe", isDirectory: true)
         try FileManager.default.createDirectory(at: views, withIntermediateDirectories: true)

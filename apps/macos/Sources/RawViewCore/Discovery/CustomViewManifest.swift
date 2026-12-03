@@ -501,6 +501,19 @@ public enum CustomViewTrustStore {
         projectRoot.standardizedFileURL.resolvingSymlinksInPath().path
     }
 
+    /// Digests computed so far in this process. Tests use it to check that a view load
+    /// hashes the views once, not once per request.
+    public static var digestComputationCount: Int { digestCounter.count }
+
+    private static let digestCounter = DigestCounter()
+
+    /// OS and hidden metadata entries are not part of the digest, on either platform:
+    /// names starting with a dot, plus Thumbs.db and desktop.ini.
+    static func isIgnoredViewEntry(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return name.hasPrefix(".") || lower == "thumbs.db" || lower == "desktop.ini"
+    }
+
     /// Trust state of a project's custom views. `changed` means the project was
     /// trusted, but its view files differ from what was trusted.
     public enum TrustState: Equatable, Sendable {
@@ -528,6 +541,7 @@ public enum CustomViewTrustStore {
     /// `F <path>\t<sha256>` for a file, `L <path>\t<target>` for a symlink, and
     /// `X <path>` for anything else. Any change to a view file changes the digest.
     public static func viewDigest(projectRoot: URL) throws -> String {
+        digestCounter.increment()
         let base = projectRoot
             .appendingPathComponent(".raw-viewer", isDirectory: true)
             .appendingPathComponent("views", isDirectory: true)
@@ -554,7 +568,7 @@ public enum CustomViewTrustStore {
 
     private static func collectViewEntries(base: URL, dir: URL, into lines: inout [String]) throws {
         let fm = FileManager.default
-        for name in try fm.contentsOfDirectory(atPath: dir.path).sorted() {
+        for name in try fm.contentsOfDirectory(atPath: dir.path).sorted() where !isIgnoredViewEntry(name) {
             let path = dir.appendingPathComponent(name).path
             let rel = String(path.dropFirst(base.path.count + 1))
             let attrs = try fm.attributesOfItem(atPath: path)
@@ -615,5 +629,36 @@ public enum CustomViewTrustStore {
             return []
         }
         return file.trusted
+    }
+}
+
+/// Trust for one load of a custom view. The digest is computed once, when the view
+/// loads or is switched to. Requests made during that load reuse the result.
+public struct CustomViewLoadTrust: Sendable {
+    public let state: CustomViewTrustStore.TrustState
+
+    public init(projectRoot: URL, globalConfigDir: URL? = nil) {
+        state = CustomViewTrustStore.status(projectRoot: projectRoot, globalConfigDir: globalConfigDir)
+    }
+
+    /// Reads the result of the load-time check. It does not hash the views again.
+    public var allowsRequests: Bool { state == .trusted }
+}
+
+/// Lock-protected counter, so Swift 6 concurrency checking accepts a shared instance.
+final class DigestCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    func increment() {
+        lock.lock()
+        value += 1
+        lock.unlock()
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
     }
 }

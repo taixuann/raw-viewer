@@ -82,11 +82,12 @@ struct CustomViewWebContainer: NSViewRepresentable {
 
     private func loadViewIfNeeded(webView: WKWebView, coordinator: Coordinator) {
         coordinator.schemeHandler?.activeView = view
-        coordinator.schemeHandler?.projectRoot = projectRoot
         let key = "\(projectRoot.path)::\(view.id)::\(view.entryURL.path)"
         guard coordinator.loadedKey != key else { return }
         coordinator.loadedKey = key
         coordinator.lastNotifiedSelection = nil
+        // Trust is rechecked once per view load or switch; the requests of this load reuse it.
+        coordinator.schemeHandler?.loadTrust = CustomViewLoadTrust(projectRoot: projectRoot)
 
         let entryPath = view.manifest.entry.hasPrefix("/")
             ? String(view.manifest.entry.dropFirst())
@@ -98,7 +99,7 @@ struct CustomViewWebContainer: NSViewRepresentable {
 
     final class RawViewSchemeHandler: NSObject, WKURLSchemeHandler {
         var activeView: DiscoveredCustomView?
-        var projectRoot: URL?
+        var loadTrust: CustomViewLoadTrust?
 
         func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
             guard let url = urlSchemeTask.request.url,
@@ -108,8 +109,8 @@ struct CustomViewWebContainer: NSViewRepresentable {
                 urlSchemeTask.didFailWithError(CustomViewError.pathEscape("Invalid custom view origin."))
                 return
             }
-            // Checked on every request: view files that changed after trust are not served.
-            guard let projectRoot, CustomViewTrustStore.isTrusted(projectRoot: projectRoot) else {
+            // Set at the start of each view load, so a view whose files changed since trust is not loaded.
+            guard let loadTrust, loadTrust.allowsRequests else {
                 urlSchemeTask.didFailWithError(CustomViewError.ioError("Custom views are not trusted for this project."))
                 return
             }

@@ -463,6 +463,7 @@ final class RawViewModel: ObservableObject {
     }
 
     func selectCustomView(_ id: String?) {
+        refreshCustomViewTrust()
         activeCustomViewID = id
         guard let id, let view = discoveredCustomViews.first(where: { $0.id == id }) else { return }
         if let presetID = view.manifest.defaultPreset,
@@ -472,16 +473,23 @@ final class RawViewModel: ObservableObject {
     }
 
     /// Trust state of the open project's custom views. Until it is `.trusted`, they do not load.
-    var customViewTrustState: CustomViewTrustStore.TrustState {
-        guard let project else { return .untrusted }
-        return CustomViewTrustStore.status(projectRoot: project.root)
+    /// Checked when the project opens, when a view is selected, and when trust is given, not on
+    /// every render, because each check hashes the view files.
+    @Published private(set) var customViewTrustState: CustomViewTrustStore.TrustState = .untrusted
+
+    func refreshCustomViewTrust() {
+        guard let project else {
+            customViewTrustState = .untrusted
+            return
+        }
+        customViewTrustState = CustomViewTrustStore.status(projectRoot: project.root)
     }
 
     /// Records the user's trust for the open project. A write failure leaves the project untrusted.
     func trustOpenProjectCustomViews() {
         guard let project else { return }
         try? CustomViewTrustStore.trust(projectRoot: project.root)
-        objectWillChange.send()
+        refreshCustomViewTrust()
     }
 
     func customViewFilesJSON() throws -> String {
@@ -1605,6 +1613,7 @@ final class RawViewModel: ObservableObject {
         _ = sessionState.beginRootChange()
         recordRecentProject(url: context.root)
         project = context
+        refreshCustomViewTrust()
         focusedSourceID = nil
         selectedSourceIDs = []
         hiddenSeries = []
