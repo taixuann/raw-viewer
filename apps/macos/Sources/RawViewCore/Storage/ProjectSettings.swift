@@ -237,14 +237,14 @@ public enum ProjectSettingsStore {
     public static func save(_ settings: ProjectSettings, projectRoot: URL) throws {
         try validateDataRoot(settings.dataRoot)
         for customID in settings.customViews {
-            guard isLoadableViewReference(customID) else {
+            guard isWritableViewReference(customID) else {
                 throw ProjectSettingsError(reason: "explorer_views custom view id \"\(customID)\" is invalid.")
             }
         }
         guard Set(settings.customViews).count == settings.customViews.count else {
             throw ProjectSettingsError(reason: "explorer_views must not repeat a custom view id.")
         }
-        guard supportedDefaultViews.contains(settings.defaultView) || isLoadableViewReference(settings.defaultView) else {
+        guard supportedDefaultViews.contains(settings.defaultView) || isWritableViewReference(settings.defaultView) else {
             throw ProjectSettingsError(reason: "default_view \"\(settings.defaultView)\" is invalid; use \"tree\" or a custom view id.")
         }
         for view in settings.explorerViews {
@@ -430,11 +430,12 @@ public enum ProjectSettingsStore {
         return try parseConfig(text: text)
     }
 
-    /// Syntax rule for a custom view reference (`default_view`, or an `explorer_views`
-    /// id). It matches the Rust config reader, which accepts any string. Only a value
-    /// that cannot be written back as a double-quoted YAML scalar is refused. Whether a
-    /// view with that id exists is checked when the view is used, not at load.
-    static func isLoadableViewReference(_ value: String) -> Bool {
+    /// Write-side rule for a custom view reference (`default_view`, or an `explorer_views`
+    /// id). `save()` writes these values into double-quoted YAML without escaping, so a
+    /// quote, a backslash, a control character or an empty value is refused at save.
+    /// Load accepts any YAML string, as the Rust reader does (see
+    /// `customViewReferenceWithQuoteAndBackslashLoadsLikeRust`).
+    static func isWritableViewReference(_ value: String) -> Bool {
         !value.isEmpty && !value.unicodeScalars.contains { scalar in
             scalar == "\"" || scalar == "\\" || scalar.value < 0x20 || scalar.value == 0x7F
         }
@@ -508,9 +509,6 @@ public enum ProjectSettingsStore {
             }
             for item in items {
                 if let customID = item.scalarValue {
-                    guard isLoadableViewReference(customID) else {
-                        throw ProjectSettingsError(reason: "explorer_views custom view id \"\(customID)\" is invalid.")
-                    }
                     customViews.append(customID)
                     continue
                 }
@@ -535,9 +533,6 @@ public enum ProjectSettingsStore {
             guard Set(customViews).count == customViews.count else {
                 throw ProjectSettingsError(reason: "explorer_views must not repeat a custom view id.")
             }
-        }
-        guard supportedDefaultViews.contains(defaultView) || isLoadableViewReference(defaultView) else {
-            throw ProjectSettingsError(reason: "default_view must be \"tree\" or a custom view id; found \"\(defaultView)\".")
         }
         var sourceLabels: [SourceLabelLayout] = []
         if let labelsNode = root.value(for: "source_labels") {

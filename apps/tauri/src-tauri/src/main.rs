@@ -122,6 +122,41 @@ fn read_custom_view_asset(
 mod tests {
     use super::*;
 
+    /// Every command in `generate_handler!` must be in the AppManifest (build.rs) and
+    /// granted by the capability. Otherwise Tauri's ACL rejects the call at runtime.
+    #[test]
+    fn every_registered_command_is_in_app_manifest_and_capability() {
+        let handler_src = include_str!("main.rs");
+        let build_src = include_str!("../build.rs");
+        let capability_src = include_str!("../capabilities/default.json");
+
+        let start = handler_src
+            .find("generate_handler![")
+            .expect("handler list present");
+        let end = handler_src[start..].find("])").expect("handler list end") + start;
+        let mut checked = 0;
+        for line in handler_src[start..end].lines().skip(1) {
+            let name = line.trim().trim_end_matches(',');
+            if name.is_empty() {
+                continue;
+            }
+            assert!(
+                build_src.contains(&format!("\"{name}\"")),
+                "command `{name}` is registered but missing from build.rs AppManifest"
+            );
+            let permission = format!("allow-{}", name.replace('_', "-"));
+            assert!(
+                capability_src.contains(&format!("\"{permission}\"")),
+                "permission `{permission}` is missing from capabilities/default.json"
+            );
+            checked += 1;
+        }
+        assert!(
+            checked >= 10,
+            "expected to check the full handler list, got {checked}"
+        );
+    }
+
     #[test]
     fn tauri_inventory_and_inspect_match_fixture_values() {
         let fixture_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))

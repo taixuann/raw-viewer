@@ -500,3 +500,23 @@ explorer_views:
         developerMode: false, explorerViews: [], customViews: ["crossbar-6x6"])
     #expect(ProjectSettingsStore.unresolvedCustomViewReferences(tree, discoveredIDs: ["crossbar-6x6"]).isEmpty)
 }
+
+// #130 repair: a quote or backslash in a view reference is valid YAML and loads as
+// Rust loads it (core/tests/custom_views.rs, parity_custom_view_reference_quote_and_backslash).
+// Only a stale reference is ignored, with a warning; the other settings still apply.
+@Test(.globalConfigIsolated) func customViewReferenceWithQuoteAndBackslashLoadsLikeRust() throws {
+    let root = try makeSettingsProject([".raw-viewer/config.yaml": #"""
+        schema_version: 1
+        data_root: "data/raw"
+        default_view: 'a"b'
+        developer_mode: true
+        explorer_views: ['x\y']
+        """# + "\n"])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let loaded = try ProjectSettingsStore.load(projectRoot: root)
+    #expect(loaded?.defaultView == "a\"b")
+    #expect(loaded?.customViews == ["x\\y"])
+    #expect(loaded?.developerMode == true, "developer_mode was dropped with a quote or backslash reference")
+    #expect(loaded?.dataRoot == "data/raw")
+}

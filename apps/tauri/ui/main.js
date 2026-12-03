@@ -186,16 +186,14 @@
 
   function assetRef(tag, name) {
     var lower = name.toLowerCase();
-    if (lower === "script") {
-      var src = htmlAttr(tag, "src");
-      return src === null ? null : { kind: "script", ref: src };
-    }
-    if (lower === "link") {
-      var href = isStylesheet(tag) ? htmlAttr(tag, "href") : null;
-      return href === null ? null : { kind: "style", ref: href };
-    }
-    var imgSrc = htmlAttr(tag, "src");
-    return imgSrc === null ? null : { kind: "img", ref: imgSrc };
+    var kind = lower === "script" ? "script" : lower === "link" ? "style" : "img";
+    var ref = null;
+    if (kind === "script") ref = htmlAttr(tag, "src");
+    else if (kind === "style") ref = isStylesheet(tag) ? htmlAttr(tag, "href") : null;
+    else ref = htmlAttr(tag, "src");
+    // data: URIs are not view files. They render as they did in v0.4.0, so they are left intact.
+    if (ref === null || /^data:/i.test(ref.trim())) return null;
+    return { kind: kind, ref: ref };
   }
 
   async function readViewRef(baseDir, viewId, ref, kind) {

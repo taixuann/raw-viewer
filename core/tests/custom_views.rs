@@ -478,3 +478,23 @@ fn report_lists_good_views_and_names_each_skipped_entry() {
         .expect("stray file reported");
     assert!(stray.error.is_none(), "stray file is not a view error");
 }
+
+// #130 repair parity case. Same values as the Swift test
+// customViewReferenceWithQuoteAndBackslashLoadsLikeRust: a quote and a backslash
+// in a custom view reference load, and the other settings still apply.
+#[test]
+fn parity_custom_view_reference_quote_and_backslash() {
+    let project = TempProject::new("parity-quote-backslash");
+    fs::write(
+        project.root.join(".raw-viewer/config.yaml"),
+        "schema_version: 1\ndata_root: \"data/raw\"\ndefault_view: 'a\"b'\ndeveloper_mode: true\nexplorer_views: ['x\\y']\n",
+    )
+    .expect("write config.yaml");
+
+    let explorer =
+        Explorer::open(&project.root).expect("config with quote and backslash must load");
+    let config = &explorer.project.config;
+    assert_eq!(config.default_view, "a\"b");
+    assert_eq!(config.explorer_views, vec!["x\\y".to_string()]);
+    assert_eq!(config.data_root, "data/raw", "other settings still apply");
+}
