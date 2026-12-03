@@ -136,7 +136,7 @@ final class CustomViewTrustTests: XCTestCase {
         let views = try makeView(in: projectA, body: "<p>one</p>")
         try FileManager.default.createDirectory(at: views.appendingPathComponent("assets"), withIntermediateDirectories: true)
         let before = try CustomViewTrustStore.viewDigest(projectRoot: projectA)
-        for name in [".DS_Store", "Thumbs.db", "desktop.ini", ".hidden-note"] {
+        for name in [".DS_Store", "Thumbs.db", "desktop.ini", "._app.js"] {
             try "meta".write(to: views.appendingPathComponent(name), atomically: true, encoding: .utf8)
             try "meta".write(to: views.appendingPathComponent("assets/\(name)"), atomically: true, encoding: .utf8)
         }
@@ -152,14 +152,44 @@ final class CustomViewTrustTests: XCTestCase {
         XCTAssertNotEqual(try CustomViewTrustStore.viewDigest(projectRoot: projectA), before)
     }
 
+    func testChangedHiddenAssetIsDetected() throws {
+        let views = try makeView(in: projectA, body: "<p>one</p>")
+        try FileManager.default.createDirectory(at: views.appendingPathComponent("assets"), withIntermediateDirectories: true)
+        try "v1".write(to: views.appendingPathComponent("assets/.lib.js"), atomically: true, encoding: .utf8)
+        try CustomViewTrustStore.trust(projectRoot: projectA, globalConfigDir: globalDir)
+        try "v2-EVIL".write(to: views.appendingPathComponent("assets/.lib.js"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(CustomViewTrustStore.status(projectRoot: projectA, globalConfigDir: globalDir), .changed,
+                       "a changed dot-named asset must not stay trusted")
+    }
+
+    func testMetadataFilesAreNotServed() throws {
+        let views = try makeView(in: projectA, body: "<p>one</p>")
+        try FileManager.default.createDirectory(at: views.appendingPathComponent("assets"), withIntermediateDirectories: true)
+        for name in [".DS_Store", "Thumbs.db", "desktop.ini", "assets/.DS_Store", "assets/._app.js", "._index.html"] {
+            try "meta".write(to: views.appendingPathComponent(name), atomically: true, encoding: .utf8)
+            XCTAssertThrowsError(try CustomViewDiscovery.loadAsset(viewDirectory: views, relativePath: name),
+                                 "\(name) must not be served") { error in
+                XCTAssertTrue(error is CustomViewError)
+            }
+        }
+    }
+
+    func testHiddenNonMetadataAssetIsServed() throws {
+        let views = try makeView(in: projectA, body: "<p>one</p>")
+        try FileManager.default.createDirectory(at: views.appendingPathComponent("assets"), withIntermediateDirectories: true)
+        try "helper".write(to: views.appendingPathComponent("assets/.helper.js"), atomically: true, encoding: .utf8)
+        let data = try CustomViewDiscovery.loadAsset(viewDirectory: views, relativePath: "assets/.helper.js")
+        XCTAssertEqual(String(decoding: data, as: UTF8.self), "helper")
+    }
+
     func testOneDigestPerViewLoadNotPerRequest() throws {
-        _ = try makeView(in: projectA, body: "<p>one</p>")
+        let views = try makeView(in: projectA, body: "<p>one</p>")
         try CustomViewTrustStore.trust(projectRoot: projectA, globalConfigDir: globalDir)
         let before = CustomViewTrustStore.digestComputationCount
         let load = CustomViewLoadTrust(projectRoot: projectA, globalConfigDir: globalDir)
         XCTAssertEqual(load.state, .trusted)
         for _ in 0..<200 {
-            XCTAssertTrue(load.allowsRequests)
+            _ = try load.serve(relativePath: "index.html", viewDirectory: views)
         }
         XCTAssertEqual(CustomViewTrustStore.digestComputationCount - before, 1,
                        "the views are hashed once per load, not once per request")
@@ -168,12 +198,67 @@ final class CustomViewTrustTests: XCTestCase {
     func testChangeBetweenLoadsIsCaughtAtTheNextLoad() throws {
         let views = try makeView(in: projectA, body: "<p>one</p>")
         try CustomViewTrustStore.trust(projectRoot: projectA, globalConfigDir: globalDir)
-        XCTAssertTrue(CustomViewLoadTrust(projectRoot: projectA, globalConfigDir: globalDir).allowsRequests)
+        let first = CustomViewLoadTrust(projectRoot: projectA, globalConfigDir: globalDir)
+        XCTAssertEqual(try first.serve(relativePath: "index.html", viewDirectory: views), Data("<p>one</p>".utf8))
 
         try "<p>two</p>".write(to: views.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
         let next = CustomViewLoadTrust(projectRoot: projectA, globalConfigDir: globalDir)
         XCTAssertEqual(next.state, .changed, "a file changed between loads is seen at the next load")
-        XCTAssertFalse(next.allowsRequests)
+        XCTAssertThrowsError(try next.serve(relativePath: "index.html", viewDirectory: views))
+    }
+
+    func testFileChangedAfterLoadIsRefusedWhenRequested() throws {
+        let views = try makeView(in: projectA, body: "<p>one</p>")
+        try CustomViewTrustStore.trust(projectRoot: projectA, globalConfigDir: globalDir)
+        let load = CustomViewLoadTrust(projectRoot: projectA, globalConfigDir: globalDir)
+
+        try "<p>two-EVIL</p>".write(to: views.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try load.serve(relativePath: "index.html", viewDirectory: views),
+                             "a file changed after load must not be served")
+        XCTAssertEqual(load.state, .changed, "the view is marked changed")
+    }
+
+    func testFileChangedAfterLoadIsRefusedEvenIfNotYetRequested() throws {
+        let views = try makeView(in: projectA, body: "<p>one</p>")
+        try FileManager.default.createDirectory(at: views.appendingPathComponent("assets"), withIntermediateDirectories: true)
+        try "v1".write(to: views.appendingPathComponent("assets/app.js"), atomically: true, encoding: .utf8)
+        try CustomViewTrustStore.trust(projectRoot: projectA, globalConfigDir: globalDir)
+        let load = CustomViewLoadTrust(projectRoot: projectA, globalConfigDir: globalDir)
+
+        try "v2-EVIL".write(to: views.appendingPathComponent("assets/app.js"), atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try load.serve(relativePath: "assets/app.js", viewDirectory: views))
+        XCTAssertEqual(load.state, .changed)
+    }
+
+    func testChangedHiddenAssetAfterLoadIsRefused() throws {
+        let views = try makeView(in: projectA, body: "<p>one</p>")
+        try FileManager.default.createDirectory(at: views.appendingPathComponent("assets"), withIntermediateDirectories: true)
+        try "v1".write(to: views.appendingPathComponent("assets/.lib.js"), atomically: true, encoding: .utf8)
+        try CustomViewTrustStore.trust(projectRoot: projectA, globalConfigDir: globalDir)
+        let load = CustomViewLoadTrust(projectRoot: projectA, globalConfigDir: globalDir)
+
+        try "v2-EVIL".write(to: views.appendingPathComponent("assets/.lib.js"), atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try load.serve(relativePath: "assets/.lib.js", viewDirectory: views))
+    }
+
+    func testFileAddedAfterLoadIsRefused() throws {
+        let views = try makeView(in: projectA, body: "<p>one</p>")
+        try CustomViewTrustStore.trust(projectRoot: projectA, globalConfigDir: globalDir)
+        let load = CustomViewLoadTrust(projectRoot: projectA, globalConfigDir: globalDir)
+
+        try FileManager.default.createDirectory(at: views.appendingPathComponent("assets"), withIntermediateDirectories: true)
+        try "new".write(to: views.appendingPathComponent("assets/new.js"), atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try load.serve(relativePath: "assets/new.js", viewDirectory: views),
+                             "a file that was not in the trusted views is not served")
+        XCTAssertEqual(load.state, .changed)
+    }
+
+    func testUnchangedFileIsServedFromTheLoad() throws {
+        let views = try makeView(in: projectA, body: "<p>one</p>")
+        try CustomViewTrustStore.trust(projectRoot: projectA, globalConfigDir: globalDir)
+        let load = CustomViewLoadTrust(projectRoot: projectA, globalConfigDir: globalDir)
+        XCTAssertEqual(try load.serve(relativePath: "index.html", viewDirectory: views), Data("<p>one</p>".utf8))
+        XCTAssertEqual(load.state, .trusted)
     }
 
     private func makeView(in project: URL, body: String) throws -> URL {

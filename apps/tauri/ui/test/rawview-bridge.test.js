@@ -238,6 +238,47 @@ test("an unload carrying a stale token does not drop the current view", async ()
   assert.equal(viewWin.posted.length, 1, "the live view is still answered");
 });
 
+test("a view that reloads or navigates away is reported as lost, and its token stops working", async () => {
+  const lost = [];
+  const { bridge, deliver } = loadBridge();
+  bridge.defaultBridge.configure({ onViewLost: () => lost.push(true) });
+  const viewWin = fakeWindowTarget();
+  const frame = fakeFrame(viewWin);
+  bridge.defaultBridge.loadViewFrame(frame, "<p>v</p>");
+  const token = tokenFrom(frame);
+
+  // location.reload() or a navigation: the view document reports unload.
+  deliver({ data: { channel: "rawview:bridge", type: "unload", token }, source: viewWin });
+  assert.equal(lost.length, 1, "the page is told the view was lost");
+
+  deliver({
+    data: { channel: "rawview:bridge", type: "request", id: 10, method: "getContext", params: {}, token },
+    source: viewWin,
+  });
+  await flush();
+  assert.equal(viewWin.posted.length, 0, "a lost view gets no answers");
+});
+
+test("selecting a view again after it was lost reconnects the bridge", async () => {
+  const { bridge, deliver } = loadBridge();
+  const oldWin = fakeWindowTarget();
+  const oldFrame = fakeFrame(oldWin);
+  bridge.defaultBridge.loadViewFrame(oldFrame, "<p>old</p>");
+  const oldToken = tokenFrom(oldFrame);
+  deliver({ data: { channel: "rawview:bridge", type: "unload", token: oldToken }, source: oldWin });
+
+  const newWin = fakeWindowTarget();
+  const newFrame = fakeFrame(newWin);
+  bridge.defaultBridge.loadViewFrame(newFrame, "<p>new</p>");
+  const newToken = tokenFrom(newFrame);
+  deliver({
+    data: { channel: "rawview:bridge", type: "request", id: 11, method: "getContext", params: {}, token: newToken },
+    source: newWin,
+  });
+  await flush();
+  assert.equal(newWin.posted.length, 1, "the newly selected view is answered");
+});
+
 test("the view bootstrap reports its own unload before it is left", () => {
   const { bridge } = loadBridge();
   const out = bridge.injectBridgeIntoHtml("<p>v</p>", TOKEN);

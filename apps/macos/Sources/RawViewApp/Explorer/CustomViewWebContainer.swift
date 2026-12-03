@@ -86,8 +86,12 @@ struct CustomViewWebContainer: NSViewRepresentable {
         guard coordinator.loadedKey != key else { return }
         coordinator.loadedKey = key
         coordinator.lastNotifiedSelection = nil
-        // Trust is rechecked once per view load or switch; the requests of this load reuse it.
+        // Trust is checked once per view load or switch: the views are hashed here, and each
+        // later request re-checks only the file it asks for.
         coordinator.schemeHandler?.loadTrust = CustomViewLoadTrust(projectRoot: projectRoot)
+        coordinator.schemeHandler?.onTrustChanged = { [weak coordinator] in
+            coordinator?.model?.refreshCustomViewTrust()
+        }
 
         let entryPath = view.manifest.entry.hasPrefix("/")
             ? String(view.manifest.entry.dropFirst())
@@ -100,6 +104,8 @@ struct CustomViewWebContainer: NSViewRepresentable {
     final class RawViewSchemeHandler: NSObject, WKURLSchemeHandler {
         var activeView: DiscoveredCustomView?
         var loadTrust: CustomViewLoadTrust?
+        /// Called on the main actor when a request shows that the view changed since it loaded.
+        var onTrustChanged: (@MainActor () -> Void)?
 
         func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
             guard let url = urlSchemeTask.request.url,
@@ -109,8 +115,7 @@ struct CustomViewWebContainer: NSViewRepresentable {
                 urlSchemeTask.didFailWithError(CustomViewError.pathEscape("Invalid custom view origin."))
                 return
             }
-            // Set at the start of each view load, so a view whose files changed since trust is not loaded.
-            guard let loadTrust, loadTrust.allowsRequests else {
+            guard let loadTrust else {
                 urlSchemeTask.didFailWithError(CustomViewError.ioError("Custom views are not trusted for this project."))
                 return
             }
@@ -124,7 +129,7 @@ struct CustomViewWebContainer: NSViewRepresentable {
             }
 
             do {
-                let data = try CustomViewDiscovery.loadAsset(viewDirectory: view.directoryURL, relativePath: relPath)
+                let data = try loadTrust.serve(relativePath: relPath, viewDirectory: view.directoryURL)
                 // Every view document carries the no-network CSP as a response header.
                 let response = HTTPURLResponse(
                     url: url,
@@ -136,6 +141,10 @@ struct CustomViewWebContainer: NSViewRepresentable {
                 urlSchemeTask.didReceive(data)
                 urlSchemeTask.didFinish()
             } catch {
+                if loadTrust.state == .changed {
+                    let notify = onTrustChanged
+                    Task { @MainActor in notify?() }
+                }
                 urlSchemeTask.didFailWithError(error)
             }
         }

@@ -77,6 +77,20 @@
         : null;
     var onPlotRequest =
       typeof opts.onPlotRequest === "function" ? opts.onPlotRequest : null;
+    var onViewLost =
+      typeof opts.onViewLost === "function" ? opts.onViewLost : null;
+
+    // The bridge stopped serving the view (it reloaded or navigated away). The
+    // host can tell the user to select the view again to reconnect.
+    function notifyViewLost() {
+      if (onViewLost) {
+        try {
+          onViewLost();
+        } catch (_err) {
+          // A failing host callback must not affect the bridge.
+        }
+      }
+    }
 
     function notifyListeners(paths) {
       var snapshot = paths.slice();
@@ -256,6 +270,7 @@
         // view's own unload message, which comes at the first navigation.
         if (viewFrame === frame) {
           viewFrame = null;
+          notifyViewLost();
         }
       };
       if (typeof iframeEl.addEventListener === "function") {
@@ -290,6 +305,7 @@
           // token stops working now, before any page the view navigated to can use it.
           if (isFromViewFrame(event, msg)) {
             viewFrame = null;
+            notifyViewLost();
           }
           return;
         }
@@ -353,6 +369,9 @@
       }
       if (typeof nextOpts.onPlotRequest === "function") {
         onPlotRequest = nextOpts.onPlotRequest;
+      }
+      if (typeof nextOpts.onViewLost === "function") {
+        onViewLost = nextOpts.onViewLost;
       }
     }
 

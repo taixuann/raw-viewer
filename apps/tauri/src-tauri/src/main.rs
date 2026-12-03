@@ -123,17 +123,18 @@ fn custom_views_digest(root: &Path) -> Result<String, String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// OS and hidden metadata entries are not part of the digest, on either platform:
-/// names starting with a dot, plus Thumbs.db and desktop.ini.
-fn is_ignored_view_entry(name: &str) -> bool {
+/// OS metadata that is never part of a view and is never served: `.DS_Store`,
+/// `Thumbs.db`, `desktop.ini`, and AppleDouble `._*` files. Matched exactly, ignoring
+/// case. Every other file, hidden or not, is part of the digest and can be served.
+fn is_os_metadata_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    name.starts_with('.') || lower == "thumbs.db" || lower == "desktop.ini"
+    lower == ".ds_store" || lower == "thumbs.db" || lower == "desktop.ini" || name.starts_with("._")
 }
 
 fn collect_view_entries(base: &Path, dir: &Path, lines: &mut Vec<String>) -> Result<(), String> {
     for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
-        if is_ignored_view_entry(&entry.file_name().to_string_lossy()) {
+        if is_os_metadata_name(&entry.file_name().to_string_lossy()) {
             continue;
         }
         let path = entry.path();
@@ -164,6 +165,10 @@ fn read_custom_view_asset(
     view_id: String,
     rel_path: String,
 ) -> Result<String, String> {
+    // OS metadata is excluded from the trust digest, so it must never reach a view.
+    if rel_path.split(['/', '\\']).any(is_os_metadata_name) {
+        return Err(format!("OS metadata file is not served: {rel_path}"));
+    }
     let explorer = Explorer::open(Path::new(&root)).map_err(|e| e.to_string())?;
     let bytes = explorer
         .load_custom_view_asset(&view_id, &rel_path)
@@ -243,7 +248,7 @@ mod tests {
         std::fs::create_dir_all(view_dir.join("assets")).unwrap();
         std::fs::write(view_dir.join("index.html"), "<p>one</p>").unwrap();
         let before = custom_views_digest(&root).expect("digest");
-        for name in [".DS_Store", "Thumbs.db", "desktop.ini", ".hidden-note"] {
+        for name in [".DS_Store", "Thumbs.db", "desktop.ini", "._app.js"] {
             std::fs::write(view_dir.join(name), "meta").unwrap();
             std::fs::write(view_dir.join("assets").join(name), "meta").unwrap();
         }
@@ -258,6 +263,53 @@ mod tests {
             before,
             "a real view file still changes the digest"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn custom_views_digest_includes_hidden_asset_changes() {
+        let root = temp_project("hidden");
+        let view_dir = root.join(".raw-viewer/views/probe");
+        std::fs::create_dir_all(view_dir.join("assets")).unwrap();
+        std::fs::write(view_dir.join("index.html"), "<p>one</p>").unwrap();
+        std::fs::write(view_dir.join("assets/.lib.js"), "v1").unwrap();
+        let before = custom_views_digest(&root).expect("digest");
+        std::fs::write(view_dir.join("assets/.lib.js"), "v2-EVIL").unwrap();
+        assert_ne!(
+            custom_views_digest(&root).expect("digest"),
+            before,
+            "a changed hidden asset must change the digest"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_custom_view_asset_refuses_os_metadata_names() {
+        let root = temp_project("refuse");
+        let view_dir = root.join(".raw-viewer/views/probe");
+        std::fs::create_dir_all(view_dir.join("assets")).unwrap();
+        std::fs::write(root.join(".raw-viewer/config.yaml"), "schema_version: 1\n").unwrap();
+        std::fs::write(
+            view_dir.join("view.yaml"),
+            "schema_version: 1\nid: probe\ntitle: \"Probe\"\nlayout: \"hybrid\"\n",
+        )
+        .unwrap();
+        std::fs::write(view_dir.join("index.html"), "<p>x</p>").unwrap();
+        for name in [
+            ".DS_Store",
+            "assets/.DS_Store",
+            "assets/Thumbs.db",
+            "assets/desktop.ini",
+            "assets/._app.js",
+        ] {
+            std::fs::write(view_dir.join(name), "meta").unwrap();
+            let result = read_custom_view_asset(
+                root.display().to_string(),
+                "probe".to_string(),
+                name.to_string(),
+            );
+            assert!(result.is_err(), "{name} must not be served, got {result:?}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

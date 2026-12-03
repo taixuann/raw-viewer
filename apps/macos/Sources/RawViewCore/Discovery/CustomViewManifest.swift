@@ -59,6 +59,7 @@ public enum CustomViewError: Error, Equatable, LocalizedError {
     case missingEntry(String)
     case fileTooLarge(String)
     case ioError(String)
+    case metadataFileRefused(String)
 
     public var errorDescription: String? {
         switch self {
@@ -70,6 +71,7 @@ public enum CustomViewError: Error, Equatable, LocalizedError {
         case .missingEntry(let path): return "Custom view entry file missing: \(path)"
         case .fileTooLarge(let path): return "Custom view file exceeds size limit: \(path)"
         case .ioError(let msg): return msg
+        case .metadataFileRefused(let path): return "OS metadata file is not served: \(path)"
         }
     }
 }
@@ -140,6 +142,9 @@ public enum CustomViewDiscovery {
         for comp in components {
             if comp.isEmpty || comp == "." || comp == ".." {
                 throw CustomViewError.pathEscape(relPath)
+            }
+            if CustomViewTrustStore.isOSMetadataName(comp) {
+                throw CustomViewError.metadataFileRefused(relPath)
             }
         }
         return components
@@ -507,11 +512,12 @@ public enum CustomViewTrustStore {
 
     private static let digestCounter = DigestCounter()
 
-    /// OS and hidden metadata entries are not part of the digest, on either platform:
-    /// names starting with a dot, plus Thumbs.db and desktop.ini.
-    static func isIgnoredViewEntry(_ name: String) -> Bool {
+    /// OS metadata that is never part of a view and is never served: `.DS_Store`,
+    /// `Thumbs.db`, `desktop.ini`, and AppleDouble `._*` files. Matched exactly, ignoring case.
+    /// Every other file, hidden or not, is part of the digest and can be served.
+    public static func isOSMetadataName(_ name: String) -> Bool {
         let lower = name.lowercased()
-        return name.hasPrefix(".") || lower == "thumbs.db" || lower == "desktop.ini"
+        return lower == ".ds_store" || lower == "thumbs.db" || lower == "desktop.ini" || name.hasPrefix("._")
     }
 
     /// Trust state of a project's custom views. `changed` means the project was
@@ -537,23 +543,32 @@ public enum CustomViewTrustStore {
 
     static let recordVersion = 2
 
+    /// The views folder as it is now: the digest over all entries, and the SHA-256 of
+    /// each regular file keyed by its path under `.raw-viewer/views/`.
+    struct ViewSnapshot {
+        let digest: String
+        let fileDigests: [String: String]
+    }
+
     /// SHA-256 over every entry under `.raw-viewer/views/`, one sorted line each:
     /// `F <path>\t<sha256>` for a file, `L <path>\t<target>` for a symlink, and
     /// `X <path>` for anything else. Any change to a view file changes the digest.
-    public static func viewDigest(projectRoot: URL) throws -> String {
+    /// OS metadata names are skipped (see `isOSMetadataName`).
+    static func snapshot(projectRoot: URL) throws -> ViewSnapshot {
         digestCounter.increment()
         let base = projectRoot
             .appendingPathComponent(".raw-viewer", isDirectory: true)
             .appendingPathComponent("views", isDirectory: true)
         let fm = FileManager.default
         var lines: [String] = []
+        var fileDigests: [String: String] = [:]
         if let attrs = try? fm.attributesOfItem(atPath: base.path) {
             switch attrs[.type] as? FileAttributeType {
             case .typeSymbolicLink?:
                 let target = (try? fm.destinationOfSymbolicLink(atPath: base.path)) ?? ""
                 lines.append("L .\t\(target)")
             case .typeDirectory?:
-                try collectViewEntries(base: base, dir: base, into: &lines)
+                try collectViewEntries(base: base, dir: base, into: &lines, fileDigests: &fileDigests)
             default:
                 lines.append("X .")
             }
@@ -563,12 +578,23 @@ public enum CustomViewTrustStore {
         for line in lines {
             hasher.update(data: Data((line + "\n").utf8))
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return ViewSnapshot(digest: digest, fileDigests: fileDigests)
     }
 
-    private static func collectViewEntries(base: URL, dir: URL, into lines: inout [String]) throws {
+    public static func viewDigest(projectRoot: URL) throws -> String {
+        try snapshot(projectRoot: projectRoot).digest
+    }
+
+    static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func collectViewEntries(
+        base: URL, dir: URL, into lines: inout [String], fileDigests: inout [String: String]
+    ) throws {
         let fm = FileManager.default
-        for name in try fm.contentsOfDirectory(atPath: dir.path).sorted() where !isIgnoredViewEntry(name) {
+        for name in try fm.contentsOfDirectory(atPath: dir.path).sorted() where !isOSMetadataName(name) {
             let path = dir.appendingPathComponent(name).path
             let rel = String(path.dropFirst(base.path.count + 1))
             let attrs = try fm.attributesOfItem(atPath: path)
@@ -578,11 +604,13 @@ public enum CustomViewTrustStore {
                 lines.append("L \(rel)\t\(target)")
             case .typeDirectory?:
                 try collectViewEntries(
-                    base: base, dir: URL(fileURLWithPath: path, isDirectory: true), into: &lines)
+                    base: base, dir: URL(fileURLWithPath: path, isDirectory: true),
+                    into: &lines, fileDigests: &fileDigests)
             case .typeRegular?:
                 let data = try Data(contentsOf: URL(fileURLWithPath: path))
-                let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                let digest = sha256Hex(data)
                 lines.append("F \(rel)\t\(digest)")
+                fileDigests[rel] = digest
             default:
                 lines.append("X \(rel)")
             }
@@ -591,11 +619,15 @@ public enum CustomViewTrustStore {
 
     /// Trusted only when the project has a record and its view files still match that record.
     public static func status(projectRoot: URL, globalConfigDir: URL? = nil) -> TrustState {
+        state(projectRoot: projectRoot, globalConfigDir: globalConfigDir, snapshot: try? snapshot(projectRoot: projectRoot))
+    }
+
+    static func state(projectRoot: URL, globalConfigDir: URL?, snapshot: ViewSnapshot?) -> TrustState {
         let k = key(projectRoot: projectRoot)
         guard let record = loadRecords(globalConfigDir: globalConfigDir).first(where: { $0.path == k }) else {
             return .untrusted
         }
-        guard let digest = try? viewDigest(projectRoot: projectRoot), digest == record.digest else {
+        guard let digest = snapshot?.digest, digest == record.digest else {
             return .changed
         }
         return .trusted
@@ -632,17 +664,45 @@ public enum CustomViewTrustStore {
     }
 }
 
-/// Trust for one load of a custom view. The digest is computed once, when the view
-/// loads or is switched to. Requests made during that load reuse the result.
-public struct CustomViewLoadTrust: Sendable {
-    public let state: CustomViewTrustStore.TrustState
+/// Trust for one load of a custom view. The views are hashed once, when the view loads
+/// or is switched to, and each file's digest is kept. Each asset request reads one file,
+/// hashes those same bytes and compares them with the load-time digest. A mismatch, or a
+/// file that was not there at load, refuses the request and marks the view `changed`.
+public final class CustomViewLoadTrust: @unchecked Sendable {
+    private let lock = NSLock()
+    private var currentState: CustomViewTrustStore.TrustState
+    /// Load-time digests, keyed by path under `.raw-viewer/views/`.
+    private let fileDigests: [String: String]
 
     public init(projectRoot: URL, globalConfigDir: URL? = nil) {
-        state = CustomViewTrustStore.status(projectRoot: projectRoot, globalConfigDir: globalConfigDir)
+        let snap = try? CustomViewTrustStore.snapshot(projectRoot: projectRoot)
+        fileDigests = snap?.fileDigests ?? [:]
+        currentState = CustomViewTrustStore.state(
+            projectRoot: projectRoot, globalConfigDir: globalConfigDir, snapshot: snap)
     }
 
-    /// Reads the result of the load-time check. It does not hash the views again.
-    public var allowsRequests: Bool { state == .trusted }
+    public var state: CustomViewTrustStore.TrustState {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentState
+    }
+
+    /// The bytes of one asset of this view, if the load is still trusted and the file is
+    /// unchanged since load. Only the requested file is read and hashed.
+    public func serve(relativePath: String, viewDirectory: URL) throws -> Data {
+        guard state == .trusted else {
+            throw CustomViewError.ioError("Custom views are not trusted for this project.")
+        }
+        let data = try CustomViewDiscovery.loadAsset(viewDirectory: viewDirectory, relativePath: relativePath)
+        let key = viewDirectory.lastPathComponent + "/" + relativePath
+        guard let expected = fileDigests[key], expected == CustomViewTrustStore.sha256Hex(data) else {
+            lock.lock()
+            currentState = .changed
+            lock.unlock()
+            throw CustomViewError.ioError("This custom view changed since it was loaded. Select it again.")
+        }
+        return data
+    }
 }
 
 /// Lock-protected counter, so Swift 6 concurrency checking accepts a shared instance.

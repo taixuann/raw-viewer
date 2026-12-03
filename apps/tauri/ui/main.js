@@ -125,6 +125,13 @@
 
   bridge.configure({
     onPlotRequest: updatePlotForPaths,
+    onViewLost: function () {
+      // Only a custom view that was on screen can be lost; the built-in inventory has no bridge.
+      if (appState.activeViewId && appState.activeViewId !== "__builtin__") {
+        plotMeta.textContent =
+          "This view reloaded or navigated away. Select it again to reconnect.";
+      }
+    },
   });
 
   window.rawview.onSelectionChanged(function (paths) {
