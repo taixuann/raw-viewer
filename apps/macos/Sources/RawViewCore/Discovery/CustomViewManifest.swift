@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public enum CustomViewLayout: String, Codable, Sendable, Equatable {
@@ -500,30 +501,119 @@ public enum CustomViewTrustStore {
         projectRoot.standardizedFileURL.resolvingSymlinksInPath().path
     }
 
-    public static func isTrusted(projectRoot: URL, globalConfigDir: URL? = nil) -> Bool {
-        loadTrusted(globalConfigDir: globalConfigDir).contains(key(projectRoot: projectRoot))
+    /// Trust state of a project's custom views. `changed` means the project was
+    /// trusted, but its view files differ from what was trusted.
+    public enum TrustState: Equatable, Sendable {
+        case trusted
+        case untrusted
+        case changed
     }
 
-    public static func trust(projectRoot: URL, globalConfigDir: URL? = nil) throws {
-        var trusted = loadTrusted(globalConfigDir: globalConfigDir)
+    /// One trusted project: its canonical key and the digest of its view files at trust time.
+    struct TrustRecord: Codable, Equatable {
+        let path: String
+        let digest: String
+    }
+
+    /// On-disk record. Version 2 stores the digest. Older records (path-only) are
+    /// not read, so existing trust is reset once.
+    private struct TrustFile: Codable {
+        let version: Int
+        let trusted: [TrustRecord]
+    }
+
+    static let recordVersion = 2
+
+    /// SHA-256 over every entry under `.raw-viewer/views/`, one sorted line each:
+    /// `F <path>\t<sha256>` for a file, `L <path>\t<target>` for a symlink, and
+    /// `X <path>` for anything else. Any change to a view file changes the digest.
+    public static func viewDigest(projectRoot: URL) throws -> String {
+        let base = projectRoot
+            .appendingPathComponent(".raw-viewer", isDirectory: true)
+            .appendingPathComponent("views", isDirectory: true)
+        let fm = FileManager.default
+        var lines: [String] = []
+        if let attrs = try? fm.attributesOfItem(atPath: base.path) {
+            switch attrs[.type] as? FileAttributeType {
+            case .typeSymbolicLink?:
+                let target = (try? fm.destinationOfSymbolicLink(atPath: base.path)) ?? ""
+                lines.append("L .\t\(target)")
+            case .typeDirectory?:
+                try collectViewEntries(base: base, dir: base, into: &lines)
+            default:
+                lines.append("X .")
+            }
+        }
+        lines.sort()
+        var hasher = SHA256()
+        for line in lines {
+            hasher.update(data: Data((line + "\n").utf8))
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func collectViewEntries(base: URL, dir: URL, into lines: inout [String]) throws {
+        let fm = FileManager.default
+        for name in try fm.contentsOfDirectory(atPath: dir.path).sorted() {
+            let path = dir.appendingPathComponent(name).path
+            let rel = String(path.dropFirst(base.path.count + 1))
+            let attrs = try fm.attributesOfItem(atPath: path)
+            switch attrs[.type] as? FileAttributeType {
+            case .typeSymbolicLink?:
+                let target = (try? fm.destinationOfSymbolicLink(atPath: path)) ?? ""
+                lines.append("L \(rel)\t\(target)")
+            case .typeDirectory?:
+                try collectViewEntries(
+                    base: base, dir: URL(fileURLWithPath: path, isDirectory: true), into: &lines)
+            case .typeRegular?:
+                let data = try Data(contentsOf: URL(fileURLWithPath: path))
+                let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                lines.append("F \(rel)\t\(digest)")
+            default:
+                lines.append("X \(rel)")
+            }
+        }
+    }
+
+    /// Trusted only when the project has a record and its view files still match that record.
+    public static func status(projectRoot: URL, globalConfigDir: URL? = nil) -> TrustState {
         let k = key(projectRoot: projectRoot)
-        guard !trusted.contains(k) else { return }
-        trusted.append(k)
+        guard let record = loadRecords(globalConfigDir: globalConfigDir).first(where: { $0.path == k }) else {
+            return .untrusted
+        }
+        guard let digest = try? viewDigest(projectRoot: projectRoot), digest == record.digest else {
+            return .changed
+        }
+        return .trusted
+    }
+
+    public static func isTrusted(projectRoot: URL, globalConfigDir: URL? = nil) -> Bool {
+        status(projectRoot: projectRoot, globalConfigDir: globalConfigDir) == .trusted
+    }
+
+    /// Records trust for the project's current view files. Replaces any earlier record for it.
+    public static func trust(projectRoot: URL, globalConfigDir: URL? = nil) throws {
+        let k = key(projectRoot: projectRoot)
+        let digest = try viewDigest(projectRoot: projectRoot)
+        var records = loadRecords(globalConfigDir: globalConfigDir).filter { $0.path != k }
+        records.append(TrustRecord(path: k, digest: digest))
         let fileURL = trustFileURL(globalConfigDir: globalConfigDir)
         try FileManager.default.createDirectory(
             at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let data = try JSONSerialization.data(withJSONObject: ["trusted": trusted.sorted()], options: [.sortedKeys])
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(TrustFile(version: recordVersion, trusted: records.sorted { $0.path < $1.path }))
         try data.write(to: fileURL, options: .atomic)
     }
 
-    /// Unreadable or malformed records count as untrusted.
-    static func loadTrusted(globalConfigDir: URL?) -> [String] {
+    /// Unreadable, malformed, or older-version records count as no trust.
+    static func loadRecords(globalConfigDir: URL?) -> [TrustRecord] {
         let fileURL = trustFileURL(globalConfigDir: globalConfigDir)
         guard let data = try? Data(contentsOf: fileURL),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let list = root["trusted"] as? [String] else {
+              let file = try? JSONDecoder().decode(TrustFile.self, from: data),
+              file.version == recordVersion else {
             return []
         }
-        return list
+        return file.trusted
     }
 }

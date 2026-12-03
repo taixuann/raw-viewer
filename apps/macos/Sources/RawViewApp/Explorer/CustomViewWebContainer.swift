@@ -6,6 +6,8 @@ import RawViewCore
 /// Shown in place of custom views until the user trusts this project.
 struct CustomViewTrustPrompt: View {
     let projectName: String
+    /// True when the project was trusted before, but its view files have changed since.
+    var changed: Bool = false
     let onTrust: () -> Void
 
     var body: some View {
@@ -13,9 +15,11 @@ struct CustomViewTrustPrompt: View {
             Image(systemName: "lock.shield")
                 .font(.system(size: 28))
                 .foregroundStyle(.secondary)
-            Text("Custom views are off for \(projectName)")
+            Text(changed ? "Custom views changed for \(projectName)" : "Custom views are off for \(projectName)")
                 .font(.headline)
-            Text("A project's view code can run and send data over the network. Trust this project to run its custom views. You are asked once, and the choice is remembered for this project.")
+            Text(changed
+                 ? "The view files in this project changed since you trusted it. Review them, then trust the project again to run them."
+                 : "A project's view code can run and send data over the network. Trust this project to run its custom views. You are asked once, and the choice is remembered for this project.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -78,6 +82,7 @@ struct CustomViewWebContainer: NSViewRepresentable {
 
     private func loadViewIfNeeded(webView: WKWebView, coordinator: Coordinator) {
         coordinator.schemeHandler?.activeView = view
+        coordinator.schemeHandler?.projectRoot = projectRoot
         let key = "\(projectRoot.path)::\(view.id)::\(view.entryURL.path)"
         guard coordinator.loadedKey != key else { return }
         coordinator.loadedKey = key
@@ -93,6 +98,7 @@ struct CustomViewWebContainer: NSViewRepresentable {
 
     final class RawViewSchemeHandler: NSObject, WKURLSchemeHandler {
         var activeView: DiscoveredCustomView?
+        var projectRoot: URL?
 
         func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
             guard let url = urlSchemeTask.request.url,
@@ -100,6 +106,11 @@ struct CustomViewWebContainer: NSViewRepresentable {
                   let view = activeView,
                   url.host == view.id else {
                 urlSchemeTask.didFailWithError(CustomViewError.pathEscape("Invalid custom view origin."))
+                return
+            }
+            // Checked on every request: view files that changed after trust are not served.
+            guard let projectRoot, CustomViewTrustStore.isTrusted(projectRoot: projectRoot) else {
+                urlSchemeTask.didFailWithError(CustomViewError.ioError("Custom views are not trusted for this project."))
                 return
             }
 
@@ -113,17 +124,12 @@ struct CustomViewWebContainer: NSViewRepresentable {
 
             do {
                 let data = try CustomViewDiscovery.loadAsset(viewDirectory: view.directoryURL, relativePath: relPath)
-                let mime = Self.mimeType(forPath: relPath)
                 // Every view document carries the no-network CSP as a response header.
                 let response = HTTPURLResponse(
                     url: url,
                     statusCode: 200,
                     httpVersion: "HTTP/1.1",
-                    headerFields: [
-                        "Content-Type": mime,
-                        "Content-Length": String(data.count),
-                        "Content-Security-Policy": CustomViewTrustStore.viewContentSecurityPolicy,
-                    ]
+                    headerFields: CustomViewResponse.headerFields(forPath: relPath, byteCount: data.count)
                 )!
                 urlSchemeTask.didReceive(response)
                 urlSchemeTask.didReceive(data)
@@ -134,22 +140,6 @@ struct CustomViewWebContainer: NSViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}
-
-        private static func mimeType(forPath path: String) -> String {
-            let ext = (path as NSString).pathExtension.lowercased()
-            switch ext {
-            case "html", "htm": return "text/html"
-            case "js", "mjs": return "application/javascript"
-            case "css": return "text/css"
-            case "json": return "application/json"
-            case "svg": return "image/svg+xml"
-            case "png": return "image/png"
-            case "jpg", "jpeg": return "image/jpeg"
-            case "woff2": return "font/woff2"
-            case "txt", "csv": return "text/plain"
-            default: return "application/octet-stream"
-            }
-        }
     }
 
     @MainActor

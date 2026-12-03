@@ -31,6 +31,9 @@ const netHits = [];
 const MOCK_JS = `
 (function () {
   var params = new URLSearchParams(location.search);
+  // The view digest the mock reports. Changing it simulates view files that
+  // changed after the project was trusted.
+  var DIGEST = params.get("digest") || "digest-A";
   window.__TAURI__ = {
     core: {
       invoke: function (cmd) {
@@ -38,7 +41,7 @@ const MOCK_JS = `
           case "core_status": return Promise.resolve("ready");
           case "open_project": return Promise.resolve({ root: "/test/project-a", data_root: "" });
           case "list_custom_views": return Promise.resolve([
-            { id: "probe", title: "Probe", layout: "hybrid", entry: "index.html", default_preset: "nature-single" }
+            { id: "probe", title: "Probe", layout: "hybrid", entry: "index.html", default_preset: "nature-single", project_digest: DIGEST }
           ]);
           case "read_custom_view_asset": return fetch("/__test/probe-view.html").then(function (r) { return r.text(); });
           case "inventory": return Promise.resolve({ sources: [] });
@@ -54,6 +57,12 @@ const MOCK_JS = `
       out.id = "probe-out";
       out.textContent = JSON.stringify(d.result);
       document.body.appendChild(out);
+    }
+    if (d && d.channel === "navprobe") {
+      var nav = document.createElement("pre");
+      nav.id = "navprobe-out";
+      nav.textContent = JSON.stringify(d.result);
+      document.body.appendChild(nav);
     }
   });
   document.addEventListener("DOMContentLoaded", function () {
@@ -79,6 +88,14 @@ function probeView() {
 (function () {
   var NET = ${JSON.stringify(NET)};
   var result = { marker: "ran", attempts: {}, violations: [] };
+  // Called while the view is still parsing, before the parent could have
+  // registered the frame on load. It must still be answered.
+  var parseTime = { status: "pending" };
+  result.parseTimeFiles = parseTime;
+  window.rawview.files().then(
+    function (r) { parseTime.status = "resolved:" + r.length; },
+    function (e) { parseTime.status = "rejected:" + (e && e.message); }
+  );
   document.addEventListener("securitypolicyviolation", function (e) {
     result.violations.push(e.effectiveDirective);
   });
@@ -112,9 +129,37 @@ function probeView() {
   setTimeout(function () {
     parent.postMessage({ channel: "probe", result: result }, "*");
   }, 2500);
+  // Navigate the view frame itself to a page the view does not control.
+  setTimeout(function () {
+    location.href = "http://127.0.0.1:${APP_PORT}/__test/nav.html";
+  }, 3000);
 })();
 </script>
 </body></html>`;
+}
+
+// A page that a view navigated its frame to. It has no bridge of its own and
+// fires forged bridge requests at the parent. It must get no answer.
+function navPage() {
+  return `<!doctype html><html><body>
+<script>
+(function () {
+  var out = { navigated: true, spoofResponses: 0, spoofSent: 0 };
+  window.addEventListener("message", function (e) {
+    var d = e.data;
+    if (d && d.channel === "rawview:bridge" && d.type === "response") out.spoofResponses += 1;
+  });
+  setTimeout(function () {
+    [["getContext", {}], ["files", {}]].forEach(function (pair, i) {
+      parent.postMessage({ channel: "rawview:bridge", type: "request", id: 70 + i, method: pair[0], params: pair[1] }, "*");
+      out.spoofSent += 1;
+    });
+  }, 300);
+  setTimeout(function () {
+    parent.postMessage({ channel: "navprobe", result: out }, "*");
+  }, 1500);
+})();
+</script></body></html>`;
 }
 
 function serveApp(req, res) {
@@ -131,6 +176,9 @@ function serveApp(req, res) {
   } else if (pathname === "/__test/mock.js") {
     body = MOCK_JS;
     type = "application/javascript";
+  } else if (pathname === "/__test/nav.html") {
+    body = navPage();
+    type = "text/html";
   } else if (pathname === "/__test/probe-view.html") {
     body = probeView();
     type = "text/html";
@@ -234,6 +282,8 @@ async function runChrome(profile, query) {
         banner: document.getElementById("custom-view-trust") ? document.getElementById("custom-view-trust").style.display : null,
         srcdoc: document.getElementById("custom-view-frame") ? document.getElementById("custom-view-frame").hasAttribute("srcdoc") : null,
         core: document.getElementById("core-status") ? document.getElementById("core-status").textContent : null,
+        navprobe: document.getElementById("navprobe-out") ? document.getElementById("navprobe-out").textContent : null,
+        bannerText: document.getElementById("custom-view-trust") ? document.getElementById("custom-view-trust").textContent : null,
         trustBtn: !!document.getElementById("trust-project-btn"),
         frameDisplay: document.getElementById("custom-view-frame") ? getComputedStyle(document.getElementById("custom-view-frame")).display : null,
         viewValue: document.getElementById("view-switcher") ? document.getElementById("view-switcher").value : null,
@@ -305,6 +355,18 @@ async function main() {
       networkRequests: netHits.slice(),
     };
     assert.equal(report.afterTrust.probeRan, true, "after trust: view runs");
+    report.afterTrust.navigation = stateB.navprobe ? JSON.parse(stateB.navprobe) : "not navigated";
+    if (stateB.navprobe) {
+      const nav = JSON.parse(stateB.navprobe);
+      assert.equal(nav.spoofSent, 2, "navigated page sent its forged requests");
+      assert.equal(nav.spoofResponses, 0, "navigated page must get no bridge response");
+    }
+    report.afterTrust.parseTimeFiles = outB.parseTimeFiles.status;
+    assert.match(
+      outB.parseTimeFiles.status,
+      /^resolved:/,
+      "a bridge call made while the view parses must be answered, got " + outB.parseTimeFiles.status
+    );
     assert.equal(report.afterTrust.networkRequests.length, 0, "view network requests reach server: 0");
     assert.ok(report.afterTrust.cspViolations > 0, "CSP reported violations for blocked loads");
     for (const [name, state] of Object.entries(outB.attempts)) {
@@ -315,6 +377,20 @@ async function main() {
     netHits.length = 0;
     const stateC = await runChrome(profile, "");
     const outC = probeFromState(stateC);
+    // 4. View files changed after trust (digest differs): the view must not
+    //    run, and the banner must say the views changed.
+    netHits.length = 0;
+    const stateD = await runChrome(profile, "?digest=digest-B");
+    report.changedDigest = {
+      probeRan: probeFromState(stateD) !== null,
+      bannerShown: bannerShownFromState(stateD),
+      bannerSaysChanged: /changed since you trusted/.test(stateD.bannerText || ""),
+      networkRequests: netHits.length,
+    };
+    assert.equal(report.changedDigest.probeRan, false, "changed views must not run without a new trust");
+    assert.equal(report.changedDigest.bannerShown, true, "changed views show the trust banner");
+    assert.equal(report.changedDigest.bannerSaysChanged, true, "banner explains the views changed");
+
     report.persisted = {
       probeRan: outC !== null && outC.marker === "ran",
       bannerShown: bannerShownFromState(stateC),

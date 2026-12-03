@@ -2534,7 +2534,9 @@ name = "raw-viewer-tauri"
 version = "0.1.0"
 dependencies = [
  "raw-viewer-core",
+ "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
 ]

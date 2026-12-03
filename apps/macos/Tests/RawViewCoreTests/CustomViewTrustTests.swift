@@ -75,7 +75,7 @@ final class CustomViewTrustTests: XCTestCase {
     func testTrustingTwiceKeepsOneRecord() throws {
         try CustomViewTrustStore.trust(projectRoot: projectA, globalConfigDir: globalDir)
         try CustomViewTrustStore.trust(projectRoot: projectA, globalConfigDir: globalDir)
-        XCTAssertEqual(CustomViewTrustStore.loadTrusted(globalConfigDir: globalDir).count, 1)
+        XCTAssertEqual(CustomViewTrustStore.loadRecords(globalConfigDir: globalDir).count, 1)
     }
 
     func testViewCSPBlocksEveryNetworkLoad() {
@@ -88,6 +88,57 @@ final class CustomViewTrustTests: XCTestCase {
         XCTAssertFalse(csp.contains("https:"), "no https origins")
         XCTAssertFalse(csp.contains("ws:"), "no ws origins")
         XCTAssertFalse(csp.contains("*"), "no wildcard sources")
+    }
+
+    func testChangedViewFileUntrustsTheProjectAgain() throws {
+        let views = try makeView(in: projectA, body: "<p>one</p>")
+        try CustomViewTrustStore.trust(projectRoot: projectA, globalConfigDir: globalDir)
+        XCTAssertEqual(CustomViewTrustStore.status(projectRoot: projectA, globalConfigDir: globalDir), .trusted)
+
+        try "<p>two</p>".write(to: views.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(
+            CustomViewTrustStore.status(projectRoot: projectA, globalConfigDir: globalDir), .changed,
+            "a view file changed after trust must not stay trusted")
+        XCTAssertFalse(CustomViewTrustStore.isTrusted(projectRoot: projectA, globalConfigDir: globalDir))
+    }
+
+    func testAddedAssetChangesTheDigest() throws {
+        let views = try makeView(in: projectA, body: "<p>one</p>")
+        let before = try CustomViewTrustStore.viewDigest(projectRoot: projectA)
+        try FileManager.default.createDirectory(at: views.appendingPathComponent("assets"), withIntermediateDirectories: true)
+        try "window.x = 1;".write(to: views.appendingPathComponent("assets/extra.js"), atomically: true, encoding: .utf8)
+        XCTAssertNotEqual(try CustomViewTrustStore.viewDigest(projectRoot: projectA), before)
+    }
+
+    func testRetrustingAfterAChangeKeepsOneRecord() throws {
+        let views = try makeView(in: projectA, body: "<p>one</p>")
+        try CustomViewTrustStore.trust(projectRoot: projectA, globalConfigDir: globalDir)
+        try "<p>two</p>".write(to: views.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
+        try CustomViewTrustStore.trust(projectRoot: projectA, globalConfigDir: globalDir)
+        XCTAssertEqual(CustomViewTrustStore.status(projectRoot: projectA, globalConfigDir: globalDir), .trusted)
+        XCTAssertEqual(CustomViewTrustStore.loadRecords(globalConfigDir: globalDir).count, 1)
+    }
+
+    func testPathOnlyRecordsFromTheOldFormatAreIgnored() throws {
+        try FileManager.default.createDirectory(at: globalDir, withIntermediateDirectories: true)
+        let old = #"{"trusted":["\#(projectA.standardizedFileURL.path)"]}"#
+        try old.write(to: CustomViewTrustStore.trustFileURL(globalConfigDir: globalDir), atomically: true, encoding: .utf8)
+        XCTAssertEqual(CustomViewTrustStore.status(projectRoot: projectA, globalConfigDir: globalDir), .untrusted)
+    }
+
+    func testProjectWithNoViewsHasAStableDigest() throws {
+        let a = try CustomViewTrustStore.viewDigest(projectRoot: projectA)
+        let b = try CustomViewTrustStore.viewDigest(projectRoot: projectA)
+        XCTAssertEqual(a, b)
+    }
+
+    private func makeView(in project: URL, body: String) throws -> URL {
+        let views = project.appendingPathComponent(".raw-viewer/views/probe", isDirectory: true)
+        try FileManager.default.createDirectory(at: views, withIntermediateDirectories: true)
+        try "schema_version: 1\nid: probe\ntitle: Probe\nlayout: hybrid\nentry: index.html\n"
+            .write(to: views.appendingPathComponent("view.yaml"), atomically: true, encoding: .utf8)
+        try body.write(to: views.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
+        return views
     }
 
     private func projectContents(_ dir: URL) throws -> [String] {

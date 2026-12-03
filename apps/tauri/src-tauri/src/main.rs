@@ -4,8 +4,19 @@
 use raw_viewer_core::explorer::{
     Explorer, InspectionReport, InventoryReport, MatchOutcome, ProfileSummary, ProjectSummary,
 };
+use raw_viewer_core::paths::{PROJECT_CONFIG_DIRECTORY_NAME, VIEWS_DIR};
 use raw_viewer_core::views::CustomViewSummary;
+use sha2::{Digest, Sha256};
 use std::path::Path;
+
+/// A listed custom view, plus the digest of the project's view files. The UI
+/// compares the digest with the one recorded at trust time.
+#[derive(serde::Serialize)]
+struct CustomViewListing {
+    #[serde(flatten)]
+    view: CustomViewSummary,
+    project_digest: String,
+}
 
 fn main() {
     tauri::Builder::default()
@@ -74,9 +85,66 @@ fn load_measurement(root: String, relative_path: String) -> Result<serde_json::V
 }
 
 #[tauri::command]
-fn list_custom_views(root: String) -> Result<Vec<CustomViewSummary>, String> {
+fn list_custom_views(root: String) -> Result<Vec<CustomViewListing>, String> {
     let explorer = Explorer::open(Path::new(&root)).map_err(|e| e.to_string())?;
-    explorer.list_custom_views().map_err(|e| e.to_string())
+    let views = explorer.list_custom_views().map_err(|e| e.to_string())?;
+    let digest = custom_views_digest(Path::new(&root))?;
+    Ok(views
+        .into_iter()
+        .map(|view| CustomViewListing {
+            view,
+            project_digest: digest.clone(),
+        })
+        .collect())
+}
+
+/// SHA-256 over every entry under `.raw-viewer/views/`, one sorted line each:
+/// `F <path> <sha256>` for a file, `L <path> <target>` for a symlink, and
+/// `X <path>` for anything else. A change to any view file changes the digest,
+/// so trust recorded against an earlier digest no longer applies.
+fn custom_views_digest(root: &Path) -> Result<String, String> {
+    let base = root.join(PROJECT_CONFIG_DIRECTORY_NAME).join(VIEWS_DIR);
+    let mut lines = Vec::new();
+    match std::fs::symlink_metadata(&base) {
+        Err(_) => {}
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let target = std::fs::read_link(&base).map_err(|e| e.to_string())?;
+            lines.push(format!("L .\t{}", target.display()));
+        }
+        Ok(meta) if meta.is_dir() => collect_view_entries(&base, &base, &mut lines)?,
+        Ok(_) => lines.push("X .".to_string()),
+    }
+    lines.sort();
+    let mut hasher = Sha256::new();
+    for line in &lines {
+        hasher.update(line.as_bytes());
+        hasher.update(b"\n");
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn collect_view_entries(base: &Path, dir: &Path, lines: &mut Vec<String>) -> Result<(), String> {
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        let rel = path
+            .strip_prefix(base)
+            .map_err(|e| e.to_string())?
+            .display()
+            .to_string();
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(&path).map_err(|e| e.to_string())?;
+            lines.push(format!("L {rel}\t{}", target.display()));
+        } else if meta.is_dir() {
+            collect_view_entries(base, &path, lines)?;
+        } else if meta.is_file() {
+            let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+            lines.push(format!("F {rel}\t{:x}", Sha256::digest(&bytes)));
+        } else {
+            lines.push(format!("X {rel}"));
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -120,6 +188,53 @@ mod tests {
         );
     }
 
+    fn temp_project(tag: &str) -> std::path::PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "rawview-digest-{tag}-{}-{unique}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn custom_views_digest_changes_when_any_view_file_changes() {
+        let root = temp_project("change");
+        let view_dir = root.join(".raw-viewer/views/probe");
+        std::fs::create_dir_all(view_dir.join("assets")).unwrap();
+        std::fs::write(view_dir.join("view.yaml"), "id: probe\n").unwrap();
+        std::fs::write(view_dir.join("index.html"), "<p>one</p>").unwrap();
+
+        let first = custom_views_digest(&root).expect("digest");
+        assert_eq!(
+            custom_views_digest(&root).expect("digest"),
+            first,
+            "stable when unchanged"
+        );
+
+        std::fs::write(view_dir.join("index.html"), "<p>two</p>").unwrap();
+        let edited = custom_views_digest(&root).expect("digest");
+        assert_ne!(edited, first, "editing the entry changes the digest");
+
+        std::fs::write(view_dir.join("assets/extra.js"), "window.x = 1;").unwrap();
+        let added = custom_views_digest(&root).expect("digest");
+        assert_ne!(added, edited, "adding an asset changes the digest");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn custom_views_digest_without_views_is_stable() {
+        let root = temp_project("empty");
+        std::fs::create_dir_all(&root).unwrap();
+        let a = custom_views_digest(&root).expect("digest");
+        let b = custom_views_digest(&root).expect("digest");
+        assert_eq!(a, b);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn tauri_list_custom_views_and_read_asset_parity() {
         let unique = std::time::SystemTime::now()
@@ -149,9 +264,14 @@ mod tests {
         let root_str = root.display().to_string();
         let views = list_custom_views(root_str.clone()).expect("list_custom_views");
         assert_eq!(views.len(), 1);
-        assert_eq!(views[0].id, "crossbar-6x6");
-        assert_eq!(views[0].title, "Crossbar 6x6");
-        assert_eq!(views[0].entry, "index.html");
+        assert_eq!(views[0].view.id, "crossbar-6x6");
+        assert_eq!(views[0].view.title, "Crossbar 6x6");
+        assert_eq!(views[0].view.entry, "index.html");
+        assert_eq!(
+            views[0].project_digest.len(),
+            64,
+            "digest is a SHA-256 hex string"
+        );
 
         let html = read_custom_view_asset(
             root_str.clone(),

@@ -31,6 +31,8 @@ function loadBridge(invoke) {
     },
     __TAURI__: { core: { invoke: invoke || (() => Promise.resolve(null)) } },
   };
+  // Node's webcrypto stands in for the browser crypto the bridge expects.
+  win.crypto = require("node:crypto").webcrypto;
   const ctx = { window: win };
   vm.createContext(ctx);
   vm.runInContext(BRIDGE_SOURCE, ctx);
@@ -45,81 +47,179 @@ function loadBridge(invoke) {
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
-test("a message from a window that is not the registered view frame is ignored", async () => {
+
+const TOKEN = "0123456789abcdef0123456789abcdef";
+const DIGEST = "d1g3st";
+
+function fakeFrame(contentWindow) {
+  const listeners = {};
+  return {
+    contentWindow,
+    srcdoc: "",
+    addEventListener(type, cb) {
+      (listeners[type] = listeners[type] || []).push(cb);
+    },
+    removeEventListener(type, cb) {
+      listeners[type] = (listeners[type] || []).filter((x) => x !== cb);
+    },
+    fire(type) {
+      (listeners[type] || []).slice().forEach((cb) => cb({ type }));
+    },
+  };
+}
+
+// The token the bridge put in the view markup for the latest load.
+function tokenFrom(frame) {
+  const m = /var TK=("[0-9a-f]+")/.exec(frame.srcdoc);
+  assert.ok(m, "bootstrap carries the load token");
+  return JSON.parse(m[1]);
+}
+
+test("a view frame's request is ignored when it lacks the load's token", async () => {
   const calls = [];
   const { bridge, deliver } = loadBridge(async (cmd) => {
     calls.push(cmd);
     return { sources: [] };
   });
-  const viewFrame = fakeWindowTarget();
-  const spoof = fakeWindowTarget();
-  bridge.defaultBridge.registerIframe({ contentWindow: viewFrame });
+  const viewWin = fakeWindowTarget();
+  bridge.defaultBridge.loadViewFrame(fakeFrame(viewWin), "<p>v</p>");
 
   deliver({
     data: { channel: "rawview:bridge", type: "request", id: 1, method: "getContext", params: {} },
-    source: spoof,
+    source: viewWin,
   });
   await flush();
-
-  assert.equal(spoof.posted.length, 0, "spoofed source must get no response");
-  assert.equal(viewFrame.posted.length, 0, "registered frame not addressed by spoof");
+  assert.equal(viewWin.posted.length, 0, "request without token gets no response");
   assert.deepEqual(calls, []);
 });
 
-test("a request before any view frame is registered is ignored", async () => {
+test("a message from another window is ignored even with a valid token", async () => {
   const { bridge, deliver } = loadBridge();
-  const anyWindow = fakeWindowTarget();
+  const viewWin = fakeWindowTarget();
+  const spoof = fakeWindowTarget();
+  const frame = fakeFrame(viewWin);
+  bridge.defaultBridge.loadViewFrame(frame, "<p>v</p>");
+  const token = tokenFrom(frame);
+
   deliver({
-    data: { channel: "rawview:bridge", type: "request", id: 2, method: "getContext", params: {} },
-    source: anyWindow,
+    data: { channel: "rawview:bridge", type: "request", id: 1, method: "getContext", params: {}, token },
+    source: spoof,
   });
   await flush();
-  assert.equal(anyWindow.posted.length, 0);
-  assert.ok(bridge);
+  assert.equal(spoof.posted.length, 0, "spoofed source must get no response");
+  assert.equal(viewWin.posted.length, 0);
 });
 
-test("the registered view frame gets its response, and only that frame", async () => {
+test("a request made while the view is still loading is answered", async () => {
+  const calls = [];
+  const { bridge, deliver } = loadBridge(async (cmd) => {
+    calls.push(cmd);
+    return { sources: [] };
+  });
+  bridge.defaultBridge.setContext({ projectRoot: "/projects/a" });
+  const viewWin = fakeWindowTarget();
+  const frame = fakeFrame(viewWin);
+  bridge.defaultBridge.loadViewFrame(frame, "<script>rawview.files()</script>");
+  const token = tokenFrom(frame);
+
+  // No load event has fired yet: this is the parse-time call from the view.
+  deliver({
+    data: { channel: "rawview:bridge", type: "request", id: 2, method: "files", params: {}, token },
+    source: viewWin,
+  });
+  await flush();
+  assert.equal(viewWin.posted.length, 1, "parse-time request gets one response");
+  assert.equal(viewWin.posted[0].data.ok, true);
+  assert.equal(viewWin.posted[0].data.id, 2);
+  assert.deepEqual(calls, ["inventory"]);
+});
+
+test("the view frame gets its response, and other windows get nothing", async () => {
   const { bridge, deliver } = loadBridge();
-  const viewFrame = fakeWindowTarget();
+  const viewWin = fakeWindowTarget();
   const other = fakeWindowTarget();
-  bridge.defaultBridge.registerIframe({ contentWindow: viewFrame });
+  const frame = fakeFrame(viewWin);
+  bridge.defaultBridge.loadViewFrame(frame, "<p>v</p>");
+  const token = tokenFrom(frame);
 
   deliver({
-    data: { channel: "rawview:bridge", type: "request", id: 3, method: "getContext", params: {} },
-    source: viewFrame,
+    data: { channel: "rawview:bridge", type: "request", id: 3, method: "getContext", params: {}, token },
+    source: viewWin,
   });
   await flush();
 
-  assert.equal(viewFrame.posted.length, 1);
-  assert.equal(viewFrame.posted[0].data.ok, true);
-  assert.equal(viewFrame.posted[0].data.id, 3);
+  assert.equal(viewWin.posted.length, 1);
+  assert.equal(viewWin.posted[0].data.ok, true);
+  assert.equal(viewWin.posted[0].data.id, 3);
   assert.equal(other.posted.length, 0);
 });
 
-test("a second registration replaces the first view frame", async () => {
+test("a second load replaces the first: the old token no longer works", async () => {
   const { bridge, deliver } = loadBridge();
-  const oldFrame = fakeWindowTarget();
-  const newFrame = fakeWindowTarget();
-  bridge.defaultBridge.registerIframe({ contentWindow: oldFrame });
-  bridge.defaultBridge.registerIframe({ contentWindow: newFrame });
+  const oldWin = fakeWindowTarget();
+  const newWin = fakeWindowTarget();
+  const oldFrame = fakeFrame(oldWin);
+  const newFrame = fakeFrame(newWin);
+  bridge.defaultBridge.loadViewFrame(oldFrame, "<p>old</p>");
+  const oldToken = tokenFrom(oldFrame);
+  bridge.defaultBridge.loadViewFrame(newFrame, "<p>new</p>");
 
+  assert.notEqual(tokenFrom(newFrame), oldToken, "each load gets its own token");
   deliver({
-    data: { channel: "rawview:bridge", type: "request", id: 4, method: "getContext", params: {} },
-    source: oldFrame,
+    data: { channel: "rawview:bridge", type: "request", id: 4, method: "getContext", params: {}, token: oldToken },
+    source: oldWin,
   });
   await flush();
-  assert.equal(oldFrame.posted.length, 0, "replaced frame is no longer trusted");
+  assert.equal(oldWin.posted.length, 0, "replaced frame is no longer trusted");
 });
 
-test("selection broadcasts reach only the registered view frame", () => {
+test("after the frame navigates away, the navigated page gets no bridge access", async () => {
+  const { bridge, deliver } = loadBridge();
+  const viewWin = fakeWindowTarget();
+  const frame = fakeFrame(viewWin);
+  bridge.defaultBridge.loadViewFrame(frame, "<p>v</p>");
+  const token = tokenFrom(frame);
+
+  frame.fire("load"); // the view's own document
+  frame.fire("load"); // the frame navigated to another page
+
+  // The navigated page reuses the same window object but has no token.
+  deliver({
+    data: { channel: "rawview:bridge", type: "request", id: 5, method: "getContext", params: {}, token },
+    source: viewWin,
+  });
+  await flush();
+  assert.equal(viewWin.posted.length, 0, "forged or replayed token after navigation gets no response");
+
+  bridge.defaultBridge.setContext({ selectedPaths: ["a.csv"] });
+  assert.equal(viewWin.posted.length, 0, "selection is not broadcast to a navigated page");
+});
+
+test("the view's own load does not drop the bridge", async () => {
+  const { bridge, deliver } = loadBridge();
+  const viewWin = fakeWindowTarget();
+  const frame = fakeFrame(viewWin);
+  bridge.defaultBridge.loadViewFrame(frame, "<p>v</p>");
+  const token = tokenFrom(frame);
+  frame.fire("load");
+
+  deliver({
+    data: { channel: "rawview:bridge", type: "request", id: 6, method: "getContext", params: {}, token },
+    source: viewWin,
+  });
+  await flush();
+  assert.equal(viewWin.posted.length, 1, "view still answered after its own load");
+});
+
+test("selection broadcasts reach only the loaded view frame", () => {
   const { bridge } = loadBridge();
-  const viewFrame = fakeWindowTarget();
+  const viewWin = fakeWindowTarget();
   const spoof = fakeWindowTarget();
-  bridge.defaultBridge.registerIframe({ contentWindow: viewFrame });
+  bridge.defaultBridge.loadViewFrame(fakeFrame(viewWin), "<p>v</p>");
   bridge.defaultBridge.setContext({ selectedPaths: ["a.csv"] });
 
-  assert.equal(viewFrame.posted.length, 1);
-  assert.equal(viewFrame.posted[0].data.type, "selectionChanged");
+  assert.equal(viewWin.posted.length, 1);
+  assert.equal(viewWin.posted[0].data.type, "selectionChanged");
   assert.equal(spoof.posted.length, 0);
 });
 
@@ -137,7 +237,7 @@ test("view frame CSP blocks every network load", () => {
 
 test("injected HTML puts the CSP tag before any view markup", () => {
   const { bridge } = loadBridge();
-  const out = bridge.injectBridgeIntoHtml("<p>hi</p><script>window.x=1</script>");
+  const out = bridge.injectBridgeIntoHtml("<p>hi</p><script>window.x=1</script>", TOKEN);
   const cspAt = out.indexOf('<meta http-equiv="Content-Security-Policy"');
   const viewAt = out.indexOf("<p>hi</p>");
   assert.ok(cspAt >= 0, "CSP meta present");
@@ -145,51 +245,66 @@ test("injected HTML puts the CSP tag before any view markup", () => {
   assert.ok(out.indexOf("<head>") < cspAt);
 });
 
+test("injection refuses to build a view without a per-load token", () => {
+  const { bridge } = loadBridge();
+  assert.throws(() => bridge.injectBridgeIntoHtml("<p>x</p>"));
+  assert.throws(() => bridge.injectBridgeIntoHtml("<p>x</p>", "short"));
+});
+
 test("a view cannot move the CSP out of effect with a commented <head>", () => {
   const { bridge } = loadBridge();
   const hostile =
     "<!--<head>--><script>fetch('http://127.0.0.1:1/x')</script>";
-  const out = bridge.injectBridgeIntoHtml(hostile);
+  const out = bridge.injectBridgeIntoHtml(hostile, TOKEN);
   const cspAt = out.indexOf('<meta http-equiv="Content-Security-Policy"');
   const hostileAt = out.indexOf("<!--<head>-->");
   assert.ok(cspAt >= 0 && cspAt < hostileAt, "CSP precedes the hostile comment");
   assert.ok(out.indexOf("<body>") < hostileAt, "view markup sits inside body");
 });
 
-test("trust store: default untrusted, trust persists in the given storage only", () => {
-  const { bridge } = loadBridge();
-  const data = {};
-  const storage = {
+function memoryStorage(initial) {
+  const data = Object.assign({}, initial || {});
+  return {
+    data,
     getItem: (k) => (k in data ? data[k] : null),
     setItem: (k, v) => {
       data[k] = String(v);
     },
   };
+}
+
+test("trust store: default untrusted, trust persists in the given storage only", () => {
+  const { bridge } = loadBridge();
+  const storage = memoryStorage();
   const store = bridge.createTrustStore(storage);
-  assert.equal(store.isTrusted("/projects/a"), false);
-  store.trust("/projects/a");
-  assert.equal(store.isTrusted("/projects/a"), true);
-  assert.equal(store.isTrusted("/projects/b"), false);
-  assert.deepEqual(Object.keys(data), ["rawview.trustedProjects"]);
+  assert.equal(store.status("/projects/a", DIGEST), "untrusted");
+  store.trust("/projects/a", DIGEST);
+  assert.equal(store.isTrusted("/projects/a", DIGEST), true);
+  assert.equal(store.isTrusted("/projects/b", DIGEST), false);
+  assert.deepEqual(Object.keys(storage.data), ["rawview.trustedProjects.v2"]);
 
   const reopened = bridge.createTrustStore(storage);
-  assert.equal(reopened.isTrusted("/projects/a"), true, "trust survives a new store instance");
+  assert.equal(reopened.isTrusted("/projects/a", DIGEST), true, "trust survives a new store instance");
+});
+
+test("trust is bound to the view digest: changed views are untrusted again", () => {
+  const { bridge } = loadBridge();
+  const store = bridge.createTrustStore(memoryStorage());
+  store.trust("/projects/a", "digest-A");
+  assert.equal(store.status("/projects/a", "digest-A"), "trusted");
+  assert.equal(store.status("/projects/a", "digest-B"), "changed", "views changed after trust");
+  assert.equal(store.isTrusted("/projects/a", "digest-B"), false);
+  assert.equal(store.status("/projects/a", ""), "changed", "a missing digest is not trusted");
 });
 
 test("trust store canonicalizes trailing separators and rejects empty roots", () => {
   const { bridge } = loadBridge();
-  const data = {};
-  const storage = {
-    getItem: (k) => (k in data ? data[k] : null),
-    setItem: (k, v) => {
-      data[k] = String(v);
-    },
-  };
-  const store = bridge.createTrustStore(storage);
-  store.trust("/projects/a/");
-  assert.equal(store.isTrusted("/projects/a"), true);
-  assert.equal(store.isTrusted("/projects/a//"), true);
-  assert.throws(() => store.trust("   "));
+  const store = bridge.createTrustStore(memoryStorage());
+  store.trust("/projects/a/", DIGEST);
+  assert.equal(store.isTrusted("/projects/a", DIGEST), true);
+  assert.equal(store.isTrusted("/projects/a//", DIGEST), true);
+  assert.throws(() => store.trust("   ", DIGEST));
+  assert.throws(() => store.trust("/projects/a", ""), "a digest is required");
 });
 
 test("trust store treats corrupt storage as untrusted", () => {
@@ -199,5 +314,14 @@ test("trust store treats corrupt storage as untrusted", () => {
     setItem: () => {},
   };
   const store = bridge.createTrustStore(storage);
-  assert.equal(store.isTrusted("/projects/a"), false);
+  assert.equal(store.isTrusted("/projects/a", DIGEST), false);
+});
+
+test("records written before the digest existed are ignored (trust reset once)", () => {
+  const { bridge } = loadBridge();
+  const storage = memoryStorage({
+    "rawview.trustedProjects": JSON.stringify(["/projects/a"]),
+  });
+  const store = bridge.createTrustStore(storage);
+  assert.equal(store.isTrusted("/projects/a", DIGEST), false);
 });

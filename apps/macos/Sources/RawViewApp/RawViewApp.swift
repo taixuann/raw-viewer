@@ -471,10 +471,10 @@ final class RawViewModel: ObservableObject {
         }
     }
 
-    /// True once the user has trusted the open project. Until then its custom views do not load.
-    var isCustomViewProjectTrusted: Bool {
-        guard let project else { return false }
-        return CustomViewTrustStore.isTrusted(projectRoot: project.root)
+    /// Trust state of the open project's custom views. Until it is `.trusted`, they do not load.
+    var customViewTrustState: CustomViewTrustStore.TrustState {
+        guard let project else { return .untrusted }
+        return CustomViewTrustStore.status(projectRoot: project.root)
     }
 
     /// Records the user's trust for the open project. A write failure leaves the project untrusted.
@@ -1988,8 +1988,11 @@ struct RawViewShell: View {
                 VStack(spacing: 0) {
                     customViewHeader(customView)
                     Divider()
-                    if !model.isCustomViewProjectTrusted {
-                        CustomViewTrustPrompt(projectName: project.root.lastPathComponent) {
+                    if model.customViewTrustState != .trusted {
+                        CustomViewTrustPrompt(
+                            projectName: project.root.lastPathComponent,
+                            changed: model.customViewTrustState == .changed
+                        ) {
                             model.trustOpenProjectCustomViews()
                         }
                     } else if customView.manifest.layout == .full {
