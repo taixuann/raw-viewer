@@ -434,8 +434,17 @@ final class RawViewModel: ObservableObject {
         let saved = try? ProjectSettingsStore.load(projectRoot: project.root)
         explorerViews = saved?.explorerViews ?? []
         sourceLabelLayouts = saved?.sourceLabels ?? []
+        if explorerViewError?.hasPrefix("Ignored custom view reference") == true { explorerViewError = nil }
         do {
             let discovered = try CustomViewDiscovery.discover(projectRoot: project.root)
+            if let saved {
+                // A stale reference is ignored (the view falls back to Tree) and reported here.
+                let unresolved = ProjectSettingsStore.unresolvedCustomViewReferences(
+                    saved, discoveredIDs: Set(discovered.map(\.id)))
+                if !unresolved.isEmpty {
+                    explorerViewError = "Ignored custom view reference with no matching view folder: \(unresolved.joined(separator: ", ")). The other settings still apply."
+                }
+            }
             let configuredOrder = saved?.customViews ?? []
             if configuredOrder.isEmpty {
                 discoveredCustomViews = discovered

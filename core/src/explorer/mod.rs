@@ -11,8 +11,10 @@ use crate::reader::{
     decode_with_format, inspect as inspect_generic_table, load_measurement, ReaderError,
 };
 use crate::views::{
-    list_custom_views as discover_custom_views, load_custom_view_asset as read_custom_view_asset,
-    CustomViewSummary, ViewError,
+    list_custom_views as discover_custom_views,
+    list_custom_views_report as discover_custom_views_report,
+    load_custom_view_asset as read_custom_view_asset, CustomViewListing, CustomViewSummary,
+    ViewError,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -285,10 +287,23 @@ impl Explorer {
     }
 
     pub fn list_custom_views(&self) -> Result<Vec<CustomViewSummary>, ExplorerError> {
-        let mut discovered = discover_custom_views(&self.project.root)?;
+        let discovered = discover_custom_views(&self.project.root)?;
+        Ok(self.order_custom_views(discovered))
+    }
+
+    /// Like [`Explorer::list_custom_views`], but also returns each entry that was
+    /// skipped (a stray file, a folder without `view.yaml`, or a broken view) with its
+    /// reason. Valid views are ordered the same way.
+    pub fn list_custom_views_report(&self) -> Result<CustomViewListing, ExplorerError> {
+        let mut listing = discover_custom_views_report(&self.project.root)?;
+        listing.views = self.order_custom_views(listing.views);
+        Ok(listing)
+    }
+
+    fn order_custom_views(&self, mut discovered: Vec<CustomViewSummary>) -> Vec<CustomViewSummary> {
         let configured = &self.project.config.explorer_views;
         if configured.is_empty() {
-            return Ok(discovered);
+            return discovered;
         }
         let mut ordered = Vec::with_capacity(discovered.len());
         for configured_id in configured {
@@ -297,7 +312,7 @@ impl Explorer {
             }
         }
         ordered.extend(discovered);
-        Ok(ordered)
+        ordered
     }
 
     pub fn load_custom_view_asset(

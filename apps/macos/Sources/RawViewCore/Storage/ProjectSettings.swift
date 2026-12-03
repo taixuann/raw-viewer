@@ -225,8 +225,7 @@ public enum ProjectSettingsStore {
         if isLegacy {
             return try parseLegacy(text: text)
         } else {
-            let discovered = Set((try? CustomViewDiscovery.discover(projectRoot: projectRoot))?.map(\.id) ?? [])
-            return try parseConfig(text: text, discoveredCustomViewIDs: discovered)
+            return try parseConfig(text: text)
         }
     }
 
@@ -237,20 +236,16 @@ public enum ProjectSettingsStore {
     /// followed. Save failures throw; they are never swallowed.
     public static func save(_ settings: ProjectSettings, projectRoot: URL) throws {
         try validateDataRoot(settings.dataRoot)
-        for customID in settings.customViews {
-            guard CustomViewDiscovery.isValidViewID(customID) else {
-                throw ProjectSettingsError(reason: "explorer_views custom view id \"\(customID)\" is invalid.")
-            }
-        }
         guard Set(settings.customViews).count == settings.customViews.count else {
             throw ProjectSettingsError(reason: "explorer_views must not repeat a custom view id.")
         }
-        let discoveredIDs = Set((try? CustomViewDiscovery.discover(projectRoot: projectRoot))?.map(\.id) ?? [])
-        let isValidDefaultView = supportedDefaultViews.contains(settings.defaultView)
-            || settings.customViews.contains(settings.defaultView)
-            || discoveredIDs.contains(settings.defaultView)
-        guard isValidDefaultView else {
-            throw ProjectSettingsError(reason: "default_view \"\(settings.defaultView)\" is not supported; use \"tree\" or a discovered custom view id.")
+        for customID in settings.customViews {
+            try validateCustomViewID(customID)
+        }
+        try validateYAMLText(settings.defaultView, field: "default_view")
+        try validateYAMLText(settings.defaultPreset, field: "default_preset")
+        for level in settings.treeGrouping ?? [] {
+            try validateTreeGroupingLevel(level)
         }
         for view in settings.explorerViews {
             try validateViewToken(view.grammarID, field: "explorer_views grammar_id")
@@ -279,6 +274,15 @@ public enum ProjectSettingsStore {
         var info = stat()
         if lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFLNK {
             throw ProjectSettingsError(reason: "\(relativePath) is a symlink; refusing to replace it.")
+        }
+        // A file this build cannot read is never replaced: a save over it would silently reset the
+        // settings the user did not change (for example one holding an escape this build rejects).
+        if FileManager.default.fileExists(atPath: url.path) {
+            do {
+                _ = try load(projectRoot: projectRoot)
+            } catch {
+                throw ProjectSettingsError(reason: "\(relativePath) exists but cannot be read (\(error.localizedDescription)); it was left unchanged. Fix or remove the file, then save again.")
+            }
         }
         do {
             try data.write(to: url, options: [.atomic])
@@ -385,8 +389,8 @@ public enum ProjectSettingsStore {
     static func serialize(_ settings: ProjectSettings) -> String {
         var text = "schema_version: \(currentSchemaVersion)\n"
             + "data_root: \"\(settings.dataRoot)\"\n"
-            + "default_view: \"\(settings.defaultView)\"\n"
-            + "default_preset: \"\(settings.defaultPreset)\"\n"
+            + "default_view: \(yamlQuoted(settings.defaultView))\n"
+            + "default_preset: \(yamlQuoted(settings.defaultPreset))\n"
             + "developer_mode: \(settings.developerMode ? "true" : "false")\n"
         if settings.explorerViews.isEmpty && settings.customViews.isEmpty {
             text += "explorer_views: []\n"
@@ -397,7 +401,7 @@ public enum ProjectSettingsStore {
                     + "    variable: \"\(view.variable)\"\n"
             }
             for customID in settings.customViews {
-                text += "  - \"\(customID)\"\n"
+                text += "  - \(yamlQuoted(customID))\n"
             }
         }
         // Absent when empty: older files and older binaries keep their
@@ -420,7 +424,7 @@ public enum ProjectSettingsStore {
         if let treeGrouping = settings.treeGrouping, !treeGrouping.isEmpty {
             text += "tree_grouping:\n"
             for field in treeGrouping {
-                text += "  - \"\(field)\"\n"
+                text += "  - \(yamlQuoted(field))\n"
             }
         }
         return text
@@ -435,7 +439,83 @@ public enum ProjectSettingsStore {
         return try parseConfig(text: text)
     }
 
-    static func parseConfig(text: String, discoveredCustomViewIDs: Set<String> = []) throws -> ProjectSettings {
+    /// Refuses a value that save() cannot write as a double-quoted YAML scalar that both
+    /// loaders read back. Control characters other than tab and newline are refused: the
+    /// quoted form has no escape both loaders accept for them (`\x01` and `\x7F` are
+    /// rejected as unsupported escapes), so the write fails instead of producing a file
+    /// that load cannot read.
+    static func validateYAMLText(_ value: String, field: String) throws {
+        guard !value.unicodeScalars.contains(where: {
+            ($0.value < 0x20 && $0 != "\t" && $0 != "\n") || $0.value == 0x7F
+        }) else {
+            throw ProjectSettingsError(reason: "\(field) must not contain control characters other than tab and newline.")
+        }
+        // A backslash or quote followed by a combining mark (or any other extender) is one Swift
+        // Character, so the Swift reader does not match the escape. Rust reads it, Swift does not:
+        // refuse it at save so the file stays readable by both.
+        let scalars = Array(value.unicodeScalars)
+        for index in scalars.indices.dropLast() where scalars[index] == "\\" || scalars[index] == "\"" {
+            let pair = String(String.UnicodeScalarView([scalars[index], scalars[index + 1]]))
+            guard pair.count == 2 else {
+                throw ProjectSettingsError(reason: "\(field) must not put a combining mark right after a backslash or quote.")
+            }
+        }
+    }
+
+    /// A tree_grouping level as the Rust loader reads it (core/src/config.rs tree_grouping_tokens):
+    /// tokens are split on "+", trimmed, and none may be empty. ": " is refused, as for explorer ids.
+    static func validateTreeGroupingLevel(_ level: String) throws {
+        try validateYAMLText(level, field: "tree_grouping")
+        guard !level.contains(": ") else {
+            throw ProjectSettingsError(reason: "tree_grouping level \"\(level)\" must not contain \": \".")
+        }
+        let tokens = level.split(separator: "+", omittingEmptySubsequences: false)
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard !tokens.contains(where: { $0.isEmpty }) else {
+            throw ProjectSettingsError(reason: "tree_grouping level \"\(level)\" has an empty token; join grammar tokens with '+' and name each one.")
+        }
+    }
+
+    /// An explorer custom view id that both loaders read back: nonempty (both loaders reject
+    /// an empty entry) and without ": " (both loaders reject `key: value`-shaped list items).
+    static func validateCustomViewID(_ id: String) throws {
+        try validateYAMLText(id, field: "explorer_views custom view id")
+        guard !id.isEmpty else {
+            throw ProjectSettingsError(reason: "explorer_views custom view id must not be empty.")
+        }
+        guard !id.contains(": ") else {
+            throw ProjectSettingsError(reason: "explorer_views custom view id \"\(id)\" must not contain \": \".")
+        }
+    }
+
+    /// Writes a value as a double-quoted YAML scalar. Callers validate first (validateYAMLText),
+    /// so the only escapes written are the ones both loaders read: quote, backslash, tab, newline.
+    static func yamlQuoted(_ value: String) -> String {
+        var out = "\""
+        for scalar in value.unicodeScalars {
+            switch scalar {
+            case "\"": out += "\\\""
+            case "\\": out += "\\\\"
+            case "\t": out += "\\t"
+            case "\n": out += "\\n"
+            default: out.unicodeScalars.append(scalar)
+            }
+        }
+        return out + "\""
+    }
+
+    /// Custom view references with no matching discovered view. The app ignores them
+    /// and shows a warning; the settings file is not changed.
+    public static func unresolvedCustomViewReferences(_ settings: ProjectSettings, discoveredIDs: Set<String>) -> [String] {
+        var references: [String] = []
+        if !supportedDefaultViews.contains(settings.defaultView), !discoveredIDs.contains(settings.defaultView) {
+            references.append(settings.defaultView)
+        }
+        references += settings.customViews.filter { !discoveredIDs.contains($0) }
+        return references
+    }
+
+    static func parseConfig(text: String) throws -> ProjectSettings {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw ProjectSettingsError(reason: "schema_version is required.")
@@ -475,7 +555,10 @@ public enum ProjectSettingsStore {
         } else {
             dataRoot = "data/raw"
         }
-        let defaultView = root.value(for: "default_view")?.scalarValue ?? "tree"
+        // A present key keeps its scalar value as load reads it, including "" (Rust keeps ""
+        // too). Load never rewrites the file. A value that save() refuses (for example a control
+        // character from a hand-edited file) stays as read; a later save() refuses it with an error.
+        let defaultView = root.value(for: "default_view").map { $0.scalarValue ?? "" } ?? "tree"
         let defaultPreset = root.value(for: "default_preset")?.scalarValue ?? "nature-single"
         var developerMode = false
         if let modeNode = root.value(for: "developer_mode") {
@@ -492,9 +575,6 @@ public enum ProjectSettingsStore {
             }
             for item in items {
                 if let customID = item.scalarValue {
-                    guard CustomViewDiscovery.isValidViewID(customID) else {
-                        throw ProjectSettingsError(reason: "explorer_views custom view id \"\(customID)\" is invalid.")
-                    }
                     customViews.append(customID)
                     continue
                 }
@@ -519,12 +599,6 @@ public enum ProjectSettingsStore {
             guard Set(customViews).count == customViews.count else {
                 throw ProjectSettingsError(reason: "explorer_views must not repeat a custom view id.")
             }
-        }
-        let isValidDefaultView = supportedDefaultViews.contains(defaultView)
-            || customViews.contains(defaultView)
-            || discoveredCustomViewIDs.contains(defaultView)
-        guard isValidDefaultView else {
-            throw ProjectSettingsError(reason: "default_view must be \"tree\" or a discovered custom view id; found \"\(defaultView)\".")
         }
         var sourceLabels: [SourceLabelLayout] = []
         if let labelsNode = root.value(for: "source_labels") {

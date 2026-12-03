@@ -8,6 +8,9 @@ fn main() {
             "match_file",
             "inspect",
             "load_measurement",
+            "list_custom_views",
+            "list_custom_views_report",
+            "read_custom_view_asset",
         ]),
     ))
     .expect("failed to run tauri-build");

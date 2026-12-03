@@ -576,10 +576,51 @@ fn load_view_manifest_from_dir(
     }
 }
 
-/// Discover and validate all custom views under `<project_root>/.raw-viewer/views/`.
-pub fn list_custom_views(project_root: &Path) -> Result<Vec<CustomViewSummary>, ViewError> {
+/// An entry under `.raw-viewer/views/` that the listing did not return.
+#[derive(Debug)]
+pub struct SkippedEntry {
+    /// File or folder name inside `.raw-viewer/views/`.
+    pub name: String,
+    /// Human-readable reason for a diagnostic line.
+    pub reason: String,
+    /// Set for a broken view (bad manifest, symlink, unreadable). `None` for a stray
+    /// entry (a loose file, or a folder without `view.yaml`), which is ignored.
+    pub error: Option<ViewError>,
+}
+
+/// Result of a lenient listing: every valid view, plus each entry that was skipped.
+#[derive(Debug)]
+pub struct CustomViewListing {
+    pub views: Vec<CustomViewSummary>,
+    pub skipped: Vec<SkippedEntry>,
+}
+
+fn stray_entry(name: String, reason: &str) -> SkippedEntry {
+    SkippedEntry {
+        name,
+        reason: reason.to_string(),
+        error: None,
+    }
+}
+
+fn broken_entry(name: String, error: ViewError) -> SkippedEntry {
+    SkippedEntry {
+        name,
+        reason: error.to_string(),
+        error: Some(error),
+    }
+}
+
+/// Discover all custom views under `<project_root>/.raw-viewer/views/`, skipping
+/// entries that are not valid views. A stray entry is ignored; a broken view is
+/// reported in `skipped` and does not hide the other views. Only a failure to read
+/// `views/` itself returns `Err`.
+pub fn list_custom_views_report(project_root: &Path) -> Result<CustomViewListing, ViewError> {
     let Some(views_dir) = ensure_views_root(project_root)? else {
-        return Ok(Vec::new());
+        return Ok(CustomViewListing {
+            views: Vec::new(),
+            skipped: Vec::new(),
+        });
     };
 
     let entries = fs::read_dir(&views_dir).map_err(|source| ViewError::Io {
@@ -587,34 +628,73 @@ pub fn list_custom_views(project_root: &Path) -> Result<Vec<CustomViewSummary>, 
         source,
     })?;
 
-    let mut summaries = Vec::new();
+    let mut listing = CustomViewListing {
+        views: Vec::new(),
+        skipped: Vec::new(),
+    };
     for entry in entries {
         let entry = entry.map_err(|source| ViewError::Io {
             path: views_dir.clone(),
             source,
         })?;
         let path = entry.path();
-        let meta = fs::symlink_metadata(&path).map_err(|source| ViewError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(ViewError::SymlinkRejected { path });
-        }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !meta.is_dir() {
-            // Ignore OS metadata files like .DS_Store if they are regular files; reject special files.
-            if meta.is_file() && name.starts_with('.') {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(source) => {
+                listing
+                    .skipped
+                    .push(broken_entry(name, ViewError::Io { path, source }));
                 continue;
             }
-            return Err(ViewError::NotDirectory { path });
+        };
+        if meta.file_type().is_symlink() {
+            listing
+                .skipped
+                .push(broken_entry(name, ViewError::SymlinkRejected { path }));
+            continue;
         }
-        let manifest = load_view_manifest_from_dir(&path, &name)?;
-        summaries.push(CustomViewSummary::from_manifest(manifest, &name));
+        if !meta.is_dir() {
+            // OS metadata such as .DS_Store, and loose files, are not views.
+            if !name.starts_with('.') {
+                listing.skipped.push(stray_entry(name, "not a folder"));
+            }
+            continue;
+        }
+        let manifest_missing = fs::symlink_metadata(path.join(VIEW_MANIFEST_FILE))
+            .is_err_and(|source| source.kind() == io::ErrorKind::NotFound);
+        if manifest_missing {
+            listing
+                .skipped
+                .push(stray_entry(name, "no view.yaml in this folder"));
+            continue;
+        }
+        match load_view_manifest_from_dir(&path, &name) {
+            Ok(manifest) => listing
+                .views
+                .push(CustomViewSummary::from_manifest(manifest, &name)),
+            Err(err) => listing.skipped.push(broken_entry(name, err)),
+        }
     }
 
-    summaries.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(summaries)
+    listing.views.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(listing)
+}
+
+/// Discover and validate all custom views under `<project_root>/.raw-viewer/views/`.
+///
+/// Stray entries are ignored and broken views are skipped, so the valid views still
+/// load. The call fails only when no view is valid and a broken view was found; it
+/// then returns that view's error. Use [`list_custom_views_report`] to see every
+/// skipped entry.
+pub fn list_custom_views(project_root: &Path) -> Result<Vec<CustomViewSummary>, ViewError> {
+    let listing = list_custom_views_report(project_root)?;
+    if listing.views.is_empty() {
+        if let Some(error) = listing.skipped.into_iter().find_map(|s| s.error) {
+            return Err(error);
+        }
+    }
+    Ok(listing.views)
 }
 
 /// Load an asset file strictly contained inside `<project_root>/.raw-viewer/views/<view_id>/`.

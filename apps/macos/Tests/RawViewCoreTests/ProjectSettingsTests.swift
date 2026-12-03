@@ -467,3 +467,228 @@ explorer_views:
     #expect(reloaded?.developerMode == true)
     #expect(reloaded?.dataRoot == "data/raw")
 }
+
+// #128 bugfix: a stale custom view reference must not drop the other settings.
+@Test(.globalConfigIsolated) func staleCustomViewReferenceKeepsOtherSettings() throws {
+    let root = try makeSettingsProject([".raw-viewer/config.yaml": """
+        schema_version: 1
+        data_root: "data/raw"
+        default_view: "gone-view"
+        developer_mode: true
+        explorer_views:
+          - "gone-too"
+        """ + "\n"])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    // The view folder for "gone-view" does not exist. Loading must still succeed.
+    let loaded = try ProjectSettingsStore.load(projectRoot: root)
+    #expect(loaded?.developerMode == true, "developer_mode was dropped with the stale reference")
+    #expect(loaded?.dataRoot == "data/raw")
+    #expect(loaded?.defaultView == "gone-view")
+    #expect(loaded?.customViews == ["gone-too"])
+}
+
+@Test(.globalConfigIsolated) func unresolvedCustomViewReferencesNamesOnlyMissingIDs() throws {
+    let settings = ProjectSettings(
+        dataRoot: "data/raw", defaultView: "gone-view", defaultPreset: "nature-single",
+        developerMode: false, explorerViews: [], customViews: ["gone-too", "crossbar-6x6"])
+    let missing = ProjectSettingsStore.unresolvedCustomViewReferences(settings, discoveredIDs: ["crossbar-6x6"])
+    #expect(missing == ["gone-view", "gone-too"])
+
+    let tree = ProjectSettings(
+        dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single",
+        developerMode: false, explorerViews: [], customViews: ["crossbar-6x6"])
+    #expect(ProjectSettingsStore.unresolvedCustomViewReferences(tree, discoveredIDs: ["crossbar-6x6"]).isEmpty)
+}
+
+// #130 repair: a quote or backslash in a view reference is valid YAML and loads as
+// Rust loads it (core/tests/custom_views.rs, parity_custom_view_reference_quote_and_backslash).
+// Only a stale reference is ignored, with a warning; the other settings still apply.
+@Test(.globalConfigIsolated) func customViewReferenceWithQuoteAndBackslashLoadsLikeRust() throws {
+    let root = try makeSettingsProject([".raw-viewer/config.yaml": #"""
+        schema_version: 1
+        data_root: "data/raw"
+        default_view: 'a"b'
+        developer_mode: true
+        explorer_views: ['x\y']
+        """# + "\n"])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let loaded = try ProjectSettingsStore.load(projectRoot: root)
+    #expect(loaded?.defaultView == "a\"b")
+    #expect(loaded?.customViews == ["x\\y"])
+    #expect(loaded?.developerMode == true, "developer_mode was dropped with a quote or backslash reference")
+    #expect(loaded?.dataRoot == "data/raw")
+}
+
+// #130 repair 2: load and save agree. A default_view that load accepts is written by save
+// (escaped), so a later save succeeds, reloads the same value and keeps the other settings.
+@Test(.globalConfigIsolated) func quotedDefaultViewRoundTripsThroughSave() throws {
+    let cases: [(line: String, value: String)] = [
+        (#"default_view: 'a"b'"#, "a\"b"),
+        (#"default_view: 'a\b'"#, "a\\b"),
+        (#"default_view: "a\tb""#, "a\tb"),
+        (#"default_view: """#, ""),
+    ]
+    for (line, value) in cases {
+        let root = try makeSettingsProject([".raw-viewer/config.yaml": "schema_version: 1\ndata_root: \"data/raw\"\n\(line)\ndeveloper_mode: true\n"])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let loaded = try ProjectSettingsStore.load(projectRoot: root)
+        #expect(loaded?.defaultView == value, "\(line): load must return the value")
+        let next = ProjectSettings(
+            dataRoot: "data/raw", defaultView: loaded?.defaultView ?? "tree",
+            defaultPreset: "nature-single", developerMode: false, explorerViews: [])
+        try ProjectSettingsStore.save(next, projectRoot: root)
+        let reloaded = try ProjectSettingsStore.load(projectRoot: root)
+        #expect(reloaded?.defaultView == value, "\(line): save must write the value so load returns it")
+        #expect(reloaded?.developerMode == false, "\(line): a later save did not keep the other settings")
+        #expect(reloaded?.dataRoot == "data/raw", "\(line): data_root lost after a later save")
+    }
+}
+
+// #130 repair 2: an explorer_views custom id with a quote round-trips through save.
+@Test(.globalConfigIsolated) func quotedExplorerCustomIDRoundTripsThroughSave() throws {
+    let root = try makeSettingsProject([".raw-viewer/config.yaml": """
+        schema_version: 1
+        data_root: "data/raw"
+        explorer_views:
+          - 'a"b'
+          - "ok-view"
+        """ + "\n"])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let loaded = try ProjectSettingsStore.load(projectRoot: root)
+    #expect(loaded?.customViews == ["a\"b", "ok-view"])
+    if let loaded {
+        try ProjectSettingsStore.save(loaded, projectRoot: root)
+    }
+    let reloaded = try ProjectSettingsStore.load(projectRoot: root)
+    #expect(reloaded?.customViews == ["a\"b", "ok-view"], "save must write the id so load returns it")
+    #expect(reloaded?.dataRoot == "data/raw")
+}
+
+// #130 repair 3: every value save() writes must load back to the same value through the
+// Swift loader (the Rust loader is checked on the same strings in core/tests/custom_views.rs).
+@Test(.globalConfigIsolated) func savedValuesRoundTripThroughSwiftLoad() throws {
+    let cases: [(comment: String, settings: ProjectSettings)] = [
+        ("default_view quote", ProjectSettings(dataRoot: "data/raw", defaultView: "a\"b", defaultPreset: "nature-single", developerMode: false, explorerViews: [])),
+        ("default_view backslash", ProjectSettings(dataRoot: "data/raw", defaultView: "a\\b", defaultPreset: "nature-single", developerMode: false, explorerViews: [])),
+        ("default_view tab", ProjectSettings(dataRoot: "data/raw", defaultView: "a\tb", defaultPreset: "nature-single", developerMode: false, explorerViews: [])),
+        ("default_view newline", ProjectSettings(dataRoot: "data/raw", defaultView: "a\nb", defaultPreset: "nature-single", developerMode: false, explorerViews: [])),
+        ("default_view unicode", ProjectSettings(dataRoot: "data/raw", defaultView: "中😀\u{2028}", defaultPreset: "nature-single", developerMode: false, explorerViews: [])),
+        ("default_view empty", ProjectSettings(dataRoot: "data/raw", defaultView: "", defaultPreset: "nature-single", developerMode: false, explorerViews: [])),
+        ("default_view colon space", ProjectSettings(dataRoot: "data/raw", defaultView: "a: b", defaultPreset: "nature-single", developerMode: false, explorerViews: [])),
+        ("explorer id quote", ProjectSettings(dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single", developerMode: false, explorerViews: [], customViews: ["a\"b"])),
+        ("explorer id backslash", ProjectSettings(dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single", developerMode: false, explorerViews: [], customViews: ["a\\b"])),
+        ("explorer id tab", ProjectSettings(dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single", developerMode: false, explorerViews: [], customViews: ["a\tb"])),
+        ("explorer id unicode", ProjectSettings(dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single", developerMode: false, explorerViews: [], customViews: ["中"])),
+        ("explorer id colon", ProjectSettings(dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single", developerMode: false, explorerViews: [], customViews: ["a:b", "a :b", "a:"])),
+        ("tree_grouping quote and backslash", ProjectSettings(dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single", developerMode: false, explorerViews: [], treeGrouping: ["a\"b", "x\\y"])),
+    ]
+    for (comment, settings) in cases {
+        let root = try makeSettingsProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try ProjectSettingsStore.save(settings, projectRoot: root)
+        let loaded = try ProjectSettingsStore.load(projectRoot: root)
+        #expect(loaded?.defaultView == settings.defaultView, "\(comment): default_view must load back")
+        #expect(loaded?.customViews == settings.customViews, "\(comment): explorer ids must load back")
+        #expect(loaded?.treeGrouping == settings.treeGrouping, "\(comment): tree_grouping must load back")
+    }
+}
+
+// #130 repair 3: a value that load reads but no loader accepts back (control characters
+// other than tab and newline, an empty explorer id, ": " in an explorer id) is refused
+// by save with nothing written.
+@Test(.globalConfigIsolated) func saveRefusesValuesThatLoadCannotReadBackAndWritesNothing() throws {
+    let cases: [(comment: String, settings: ProjectSettings)] = [
+        ("default_view 0x01", ProjectSettings(dataRoot: "data/raw", defaultView: "a\u{1}b", defaultPreset: "nature-single", developerMode: false, explorerViews: [])),
+        ("default_view 0x7F", ProjectSettings(dataRoot: "data/raw", defaultView: "a\u{7F}b", defaultPreset: "nature-single", developerMode: false, explorerViews: [])),
+        ("default_view carriage return", ProjectSettings(dataRoot: "data/raw", defaultView: "a\rb", defaultPreset: "nature-single", developerMode: false, explorerViews: [])),
+        ("default_preset 0x01", ProjectSettings(dataRoot: "data/raw", defaultView: "tree", defaultPreset: "x\u{1}", developerMode: false, explorerViews: [])),
+        ("explorer id empty", ProjectSettings(dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single", developerMode: false, explorerViews: [], customViews: [""])),
+        ("explorer id colon space", ProjectSettings(dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single", developerMode: false, explorerViews: [], customViews: ["a: b"])),
+        ("explorer id 0x01", ProjectSettings(dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single", developerMode: false, explorerViews: [], customViews: ["a\u{1}b"])),
+        ("tree_grouping 0x7F", ProjectSettings(dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single", developerMode: false, explorerViews: [], treeGrouping: ["a\u{7F}"])),
+    ]
+    for (comment, settings) in cases {
+        let root = try makeSettingsProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        #expect(throws: ProjectSettingsError.self, "\(comment): save must refuse") {
+            try ProjectSettingsStore.save(settings, projectRoot: root)
+        }
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(".raw-viewer/config.yaml").path),
+                "\(comment): a refused save must write nothing")
+    }
+}
+
+// #130 repair 4: a tree_grouping level follows the Rust token rule (core/src/config.rs
+// tree_grouping_tokens): split on "+", trim each token, refuse an empty token. ": " is refused
+// as it is for explorer ids. A refused save writes nothing.
+@Test(.globalConfigIsolated) func saveRefusesTreeGroupingLevelsThatRustCannotReadBack() throws {
+    for level in ["x: y", "", "a+", "+b", "a++b", " + "] {
+        let root = try makeSettingsProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = ProjectSettings(
+            dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single",
+            developerMode: false, explorerViews: [], treeGrouping: [level])
+        #expect(throws: ProjectSettingsError.self, "tree_grouping \(level): save must refuse") {
+            try ProjectSettingsStore.save(settings, projectRoot: root)
+        }
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(".raw-viewer/config.yaml").path),
+                "tree_grouping \(level): a refused save must write nothing")
+    }
+    // Valid levels still save and load back, including tokens joined by "+" with spaces.
+    let root = try makeSettingsProject()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let valid = ProjectSettings(
+        dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single",
+        developerMode: false, explorerViews: [], treeGrouping: ["a + b", "c"])
+    try ProjectSettingsStore.save(valid, projectRoot: root)
+    #expect(try ProjectSettingsStore.load(projectRoot: root)?.treeGrouping == ["a + b", "c"])
+}
+
+// #130 repair 4: a file this build cannot read (for example one written by the 5e3886f escape
+// \x01) is not replaced by a save. The save throws and the file stays byte for byte.
+@Test(.globalConfigIsolated) func saveNeverOverwritesAnUnreadableSettingsFile() throws {
+    let unreadable = [
+        "schema_version: 1\ndata_root: \"data/raw\"\ndefault_view: \"a\\x01b\"\n",
+        "schema_version: 1\ndata_root: \"data/raw\"\nexplorer_views:\n  - \"a: b\"\n",
+    ]
+    for text in unreadable {
+        let root = try makeSettingsProject([".raw-viewer/config.yaml": text])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent(".raw-viewer/config.yaml")
+        let before = try Data(contentsOf: url)
+        let replacement = ProjectSettings(
+            dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single",
+            developerMode: false, explorerViews: [])
+        #expect(throws: (any Error).self, "unreadable file: load must throw") {
+            _ = try ProjectSettingsStore.load(projectRoot: root)
+        }
+        #expect(throws: ProjectSettingsError.self, "unreadable file: save must throw") {
+            try ProjectSettingsStore.save(replacement, projectRoot: root)
+        }
+        #expect(try Data(contentsOf: url) == before, "unreadable file: must be left untouched")
+    }
+}
+
+// #130 repair 4: a backslash or quote followed by a combining mark is one Swift Character, so
+// the Swift reader does not match it as an escape and cannot load it (Rust can). Save refuses
+// it. A combining mark that follows an ordinary letter is still saved and loads back.
+@Test(.globalConfigIsolated) func saveRefusesBackslashOrQuoteJoinedToCombiningMark() throws {
+    for value in ["a\\\u{0301}b", "a\"\u{0301}b"] {
+        let root = try makeSettingsProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = ProjectSettings(
+            dataRoot: "data/raw", defaultView: value, defaultPreset: "nature-single", developerMode: false, explorerViews: [])
+        #expect(throws: ProjectSettingsError.self, "default_view with a combining mark after \\ or \": save must refuse") {
+            try ProjectSettingsStore.save(settings, projectRoot: root)
+        }
+    }
+    let root = try makeSettingsProject()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let plain = ProjectSettings(
+        dataRoot: "data/raw", defaultView: "e\u{0301}", defaultPreset: "nature-single", developerMode: false, explorerViews: [])
+    try ProjectSettingsStore.save(plain, projectRoot: root)
+    #expect(try ProjectSettingsStore.load(projectRoot: root)?.defaultView == "e\u{0301}")
+}

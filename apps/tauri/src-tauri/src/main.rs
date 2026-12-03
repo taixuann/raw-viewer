@@ -18,6 +18,7 @@ fn main() {
             inspect,
             load_measurement,
             list_custom_views,
+            list_custom_views_report,
             read_custom_view_asset
         ])
         .run(tauri::generate_context!())
@@ -79,6 +80,31 @@ fn list_custom_views(root: String) -> Result<Vec<CustomViewSummary>, String> {
     explorer.list_custom_views().map_err(|e| e.to_string())
 }
 
+/// Valid custom views plus every skipped entry with its reason, so the UI can show why
+/// a view did not load. Shape: `{ "views": [...], "skipped": [{ "name", "reason", "broken" }] }`.
+#[tauri::command]
+fn list_custom_views_report(root: String) -> Result<serde_json::Value, String> {
+    let explorer = Explorer::open(Path::new(&root)).map_err(|e| e.to_string())?;
+    let listing = explorer
+        .list_custom_views_report()
+        .map_err(|e| e.to_string())?;
+    let skipped: Vec<serde_json::Value> = listing
+        .skipped
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "name": s.name,
+                "reason": s.reason,
+                "broken": s.error.is_some(),
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "views": listing.views,
+        "skipped": skipped,
+    }))
+}
+
 #[tauri::command]
 fn read_custom_view_asset(
     root: String,
@@ -95,6 +121,41 @@ fn read_custom_view_asset(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every command in `generate_handler!` must be in the AppManifest (build.rs) and
+    /// granted by the capability. Otherwise Tauri's ACL rejects the call at runtime.
+    #[test]
+    fn every_registered_command_is_in_app_manifest_and_capability() {
+        let handler_src = include_str!("main.rs");
+        let build_src = include_str!("../build.rs");
+        let capability_src = include_str!("../capabilities/default.json");
+
+        let start = handler_src
+            .find("generate_handler![")
+            .expect("handler list present");
+        let end = handler_src[start..].find("])").expect("handler list end") + start;
+        let mut checked = 0;
+        for line in handler_src[start..end].lines().skip(1) {
+            let name = line.trim().trim_end_matches(',');
+            if name.is_empty() {
+                continue;
+            }
+            assert!(
+                build_src.contains(&format!("\"{name}\"")),
+                "command `{name}` is registered but missing from build.rs AppManifest"
+            );
+            let permission = format!("allow-{}", name.replace('_', "-"));
+            assert!(
+                capability_src.contains(&format!("\"{permission}\"")),
+                "permission `{permission}` is missing from capabilities/default.json"
+            );
+            checked += 1;
+        }
+        assert!(
+            checked >= 10,
+            "expected to check the full handler list, got {checked}"
+        );
+    }
 
     #[test]
     fn tauri_inventory_and_inspect_match_fixture_values() {
@@ -118,6 +179,51 @@ mod tests {
             report.tokens.get("application-mode").map(String::as_str),
             Some("dual-sweep")
         );
+    }
+
+    #[test]
+    fn tauri_list_custom_views_report_names_skipped_stray_file() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "rawview-tauri-report-{}-{unique}",
+            std::process::id()
+        ));
+        let view_dir = root.join(".raw-viewer/views/crossbar-6x6");
+        std::fs::create_dir_all(&view_dir).unwrap();
+        std::fs::create_dir_all(root.join("data/raw")).unwrap();
+        std::fs::write(
+            root.join(".raw-viewer/config.yaml"),
+            "schema_version: 1\ndata_root: data/raw\n",
+        )
+        .unwrap();
+        std::fs::write(
+            view_dir.join("view.yaml"),
+            "schema_version: 1\nid: crossbar-6x6\ntitle: \"Crossbar 6x6\"\n",
+        )
+        .unwrap();
+        std::fs::write(view_dir.join("index.html"), "<h1>Crossbar</h1>").unwrap();
+        std::fs::write(root.join(".raw-viewer/views/notes.txt"), "stray").unwrap();
+
+        let report = list_custom_views_report(root.display().to_string())
+            .expect("report must not fail on a stray file");
+        let views = report["views"].as_array().expect("views array");
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0]["id"], "crossbar-6x6");
+        let skipped = report["skipped"].as_array().expect("skipped array");
+        let stray = skipped
+            .iter()
+            .find(|s| s["name"] == "notes.txt")
+            .expect("stray file must be named in skipped");
+        assert_eq!(stray["broken"], false, "a stray file is not a broken view");
+        let reason = stray["reason"].as_str().unwrap_or_default();
+        assert!(
+            reason.contains("not a folder"),
+            "reason must reach the caller: {reason}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

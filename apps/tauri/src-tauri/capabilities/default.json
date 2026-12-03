@@ -10,6 +10,9 @@
     "allow-list-profiles",
     "allow-match-file",
     "allow-inspect",
-    "allow-load-measurement"
+    "allow-load-measurement",
+    "allow-list-custom-views",
+    "allow-list-custom-views-report",
+    "allow-read-custom-view-asset"
   ]
 }
