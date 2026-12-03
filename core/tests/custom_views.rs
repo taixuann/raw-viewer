@@ -3,7 +3,7 @@
 
 use raw_viewer_core::explorer::{Explorer, ExplorerError};
 use raw_viewer_core::views::{
-    list_custom_views, load_custom_view_asset, CustomViewLayout, ViewError, MAX_VIEW_MANIFEST_BYTES,
+    list_custom_views, CustomViewLayout, ViewError, MAX_VIEW_MANIFEST_BYTES,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -348,8 +348,9 @@ fn ac3_symlinks_rejected_on_views_dir_view_dir_manifest_and_assets() {
         let outside = project.root.join("secret.js");
         fs::write(&outside, "secret").unwrap();
         symlink(&outside, dir.join("leak.js")).unwrap();
-        let err = load_custom_view_asset(&project.root, "crossbar", "leak.js")
-            .expect_err("must reject symlinked asset");
+        let err =
+            raw_viewer_core::views::load_custom_view_asset(&project.root, "crossbar", "leak.js")
+                .expect_err("must reject symlinked asset");
         assert!(
             matches!(err, ViewError::SymlinkRejected { .. }),
             "unexpected error: {err}"
