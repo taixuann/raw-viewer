@@ -225,8 +225,7 @@ public enum ProjectSettingsStore {
         if isLegacy {
             return try parseLegacy(text: text)
         } else {
-            let discovered = Set((try? CustomViewDiscovery.discover(projectRoot: projectRoot))?.map(\.id) ?? [])
-            return try parseConfig(text: text, discoveredCustomViewIDs: discovered)
+            return try parseConfig(text: text)
         }
     }
 
@@ -238,19 +237,15 @@ public enum ProjectSettingsStore {
     public static func save(_ settings: ProjectSettings, projectRoot: URL) throws {
         try validateDataRoot(settings.dataRoot)
         for customID in settings.customViews {
-            guard CustomViewDiscovery.isValidViewID(customID) else {
+            guard isLoadableViewReference(customID) else {
                 throw ProjectSettingsError(reason: "explorer_views custom view id \"\(customID)\" is invalid.")
             }
         }
         guard Set(settings.customViews).count == settings.customViews.count else {
             throw ProjectSettingsError(reason: "explorer_views must not repeat a custom view id.")
         }
-        let discoveredIDs = Set((try? CustomViewDiscovery.discover(projectRoot: projectRoot))?.map(\.id) ?? [])
-        let isValidDefaultView = supportedDefaultViews.contains(settings.defaultView)
-            || settings.customViews.contains(settings.defaultView)
-            || discoveredIDs.contains(settings.defaultView)
-        guard isValidDefaultView else {
-            throw ProjectSettingsError(reason: "default_view \"\(settings.defaultView)\" is not supported; use \"tree\" or a discovered custom view id.")
+        guard supportedDefaultViews.contains(settings.defaultView) || isLoadableViewReference(settings.defaultView) else {
+            throw ProjectSettingsError(reason: "default_view \"\(settings.defaultView)\" is invalid; use \"tree\" or a custom view id.")
         }
         for view in settings.explorerViews {
             try validateViewToken(view.grammarID, field: "explorer_views grammar_id")
@@ -435,7 +430,28 @@ public enum ProjectSettingsStore {
         return try parseConfig(text: text)
     }
 
-    static func parseConfig(text: String, discoveredCustomViewIDs: Set<String> = []) throws -> ProjectSettings {
+    /// Syntax rule for a custom view reference (`default_view`, or an `explorer_views`
+    /// id). It matches the Rust config reader, which accepts any string. Only a value
+    /// that cannot be written back as a double-quoted YAML scalar is refused. Whether a
+    /// view with that id exists is checked when the view is used, not at load.
+    static func isLoadableViewReference(_ value: String) -> Bool {
+        !value.isEmpty && !value.unicodeScalars.contains { scalar in
+            scalar == "\"" || scalar == "\\" || scalar.value < 0x20 || scalar.value == 0x7F
+        }
+    }
+
+    /// Custom view references with no matching discovered view. The app ignores them
+    /// and shows a warning; the settings file is not changed.
+    public static func unresolvedCustomViewReferences(_ settings: ProjectSettings, discoveredIDs: Set<String>) -> [String] {
+        var references: [String] = []
+        if !supportedDefaultViews.contains(settings.defaultView), !discoveredIDs.contains(settings.defaultView) {
+            references.append(settings.defaultView)
+        }
+        references += settings.customViews.filter { !discoveredIDs.contains($0) }
+        return references
+    }
+
+    static func parseConfig(text: String) throws -> ProjectSettings {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw ProjectSettingsError(reason: "schema_version is required.")
@@ -492,7 +508,7 @@ public enum ProjectSettingsStore {
             }
             for item in items {
                 if let customID = item.scalarValue {
-                    guard CustomViewDiscovery.isValidViewID(customID) else {
+                    guard isLoadableViewReference(customID) else {
                         throw ProjectSettingsError(reason: "explorer_views custom view id \"\(customID)\" is invalid.")
                     }
                     customViews.append(customID)
@@ -520,11 +536,8 @@ public enum ProjectSettingsStore {
                 throw ProjectSettingsError(reason: "explorer_views must not repeat a custom view id.")
             }
         }
-        let isValidDefaultView = supportedDefaultViews.contains(defaultView)
-            || customViews.contains(defaultView)
-            || discoveredCustomViewIDs.contains(defaultView)
-        guard isValidDefaultView else {
-            throw ProjectSettingsError(reason: "default_view must be \"tree\" or a discovered custom view id; found \"\(defaultView)\".")
+        guard supportedDefaultViews.contains(defaultView) || isLoadableViewReference(defaultView) else {
+            throw ProjectSettingsError(reason: "default_view must be \"tree\" or a custom view id; found \"\(defaultView)\".")
         }
         var sourceLabels: [SourceLabelLayout] = []
         if let labelsNode = root.value(for: "source_labels") {

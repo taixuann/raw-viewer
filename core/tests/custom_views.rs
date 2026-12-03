@@ -3,7 +3,8 @@
 
 use raw_viewer_core::explorer::{Explorer, ExplorerError};
 use raw_viewer_core::views::{
-    list_custom_views, CustomViewLayout, ViewError, MAX_VIEW_MANIFEST_BYTES,
+    list_custom_views, list_custom_views_report, CustomViewLayout, ViewError,
+    MAX_VIEW_MANIFEST_BYTES,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -386,4 +387,94 @@ fn ac4_custom_view_discovery_and_load_never_writes_to_project() {
     );
     assert!(!project.root.join("index.db").exists());
     assert!(!project.root.join(".raw-viewer/index.db").exists());
+}
+
+// --- #128 bugfix: one stray entry or one broken view must not hide the others ---
+
+#[test]
+fn probe_stray_folder_without_manifest_is_skipped() {
+    let project = TempProject::new("probe-stray-dir");
+    project.write_view(
+        "crossbar-6x6",
+        "schema_version: 1\nid: crossbar-6x6\ntitle: \"Crossbar\"\n",
+        "<html></html>",
+    );
+    fs::create_dir_all(project.view_dir("old-backup")).expect("create stray folder");
+
+    let views = list_custom_views(&project.root).expect("stray folder must not fail the listing");
+    let ids: Vec<&str> = views.iter().map(|v| v.id.as_str()).collect();
+    assert_eq!(ids, vec!["crossbar-6x6"]);
+}
+
+#[test]
+fn probe_stray_file_is_skipped() {
+    let project = TempProject::new("probe-stray-file");
+    project.write_view(
+        "crossbar-6x6",
+        "schema_version: 1\nid: crossbar-6x6\ntitle: \"Crossbar\"\n",
+        "<html></html>",
+    );
+    fs::write(project.root.join(".raw-viewer/views/notes.txt"), "stray").expect("write stray file");
+
+    let views = list_custom_views(&project.root).expect("stray file must not fail the listing");
+    let ids: Vec<&str> = views.iter().map(|v| v.id.as_str()).collect();
+    assert_eq!(ids, vec!["crossbar-6x6"]);
+}
+
+#[test]
+fn probe_one_bad_view_does_not_hide_good_one() {
+    let project = TempProject::new("probe-bad-view");
+    project.write_view(
+        "crossbar-6x6",
+        "schema_version: 1\nid: crossbar-6x6\ntitle: \"Crossbar\"\n",
+        "<html></html>",
+    );
+    project.write_view(
+        "wide-view",
+        "schema_version: 1\nid: wide-view\ntitle: \"Wide\"\nlayout: \"wide\"\n",
+        "<html></html>",
+    );
+
+    let views = list_custom_views(&project.root).expect("one bad view must not hide the good one");
+    let ids: Vec<&str> = views.iter().map(|v| v.id.as_str()).collect();
+    assert_eq!(ids, vec!["crossbar-6x6"]);
+}
+
+#[test]
+fn report_lists_good_views_and_names_each_skipped_entry() {
+    let project = TempProject::new("report-skipped");
+    project.write_view(
+        "crossbar-6x6",
+        "schema_version: 1\nid: crossbar-6x6\ntitle: \"Crossbar\"\n",
+        "<html></html>",
+    );
+    project.write_view(
+        "wide-view",
+        "schema_version: 1\nid: wide-view\ntitle: \"Wide\"\nlayout: \"wide\"\n",
+        "<html></html>",
+    );
+    fs::write(project.root.join(".raw-viewer/views/notes.txt"), "stray").expect("write stray file");
+
+    let listing = list_custom_views_report(&project.root).expect("report");
+    let ids: Vec<&str> = listing.views.iter().map(|v| v.id.as_str()).collect();
+    assert_eq!(ids, vec!["crossbar-6x6"]);
+
+    let broken = listing
+        .skipped
+        .iter()
+        .find(|s| s.name == "wide-view")
+        .expect("broken view reported");
+    assert!(broken.error.is_some(), "broken view must carry its error");
+    assert!(
+        broken.reason.contains("layout"),
+        "reason: {}",
+        broken.reason
+    );
+
+    let stray = listing
+        .skipped
+        .iter()
+        .find(|s| s.name == "notes.txt")
+        .expect("stray file reported");
+    assert!(stray.error.is_none(), "stray file is not a view error");
 }

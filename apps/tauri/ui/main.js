@@ -152,6 +152,120 @@
     });
   }
 
+  // A srcdoc frame resolves relative URLs against the app, not the view folder, so a
+  // view's own stylesheets, scripts and SVG images are inlined here. Each is read through
+  // read_custom_view_asset, which enforces containment. Any other reference (external,
+  // absolute, or escaping the view folder) is removed, with a console warning.
+  function resolveViewRef(baseDir, ref) {
+    var clean = String(ref).split(/[?#]/)[0];
+    if (!clean || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(clean) || /^[\/\\]/.test(clean) || clean.indexOf("\\") !== -1) {
+      return null;
+    }
+    var stack = [];
+    var parts = (baseDir + clean).split("/");
+    for (var i = 0; i < parts.length; i++) {
+      if (parts[i] === "" || parts[i] === ".") continue;
+      if (parts[i] === "..") {
+        if (stack.length === 0) return null;
+        stack.pop();
+      } else {
+        stack.push(parts[i]);
+      }
+    }
+    return stack.length > 0 ? stack.join("/") : null;
+  }
+
+  function htmlAttr(tag, name) {
+    var m = new RegExp("\\s" + name + "\\s*=\\s*([\"'])(.*?)\\1", "i").exec(tag);
+    return m ? m[2] : null;
+  }
+
+  function isStylesheet(tag) {
+    return /\brel\s*=\s*["'][^"']*stylesheet/i.test(tag);
+  }
+
+  function assetRef(tag, name) {
+    var lower = name.toLowerCase();
+    if (lower === "script") {
+      var src = htmlAttr(tag, "src");
+      return src === null ? null : { kind: "script", ref: src };
+    }
+    if (lower === "link") {
+      var href = isStylesheet(tag) ? htmlAttr(tag, "href") : null;
+      return href === null ? null : { kind: "style", ref: href };
+    }
+    var imgSrc = htmlAttr(tag, "src");
+    return imgSrc === null ? null : { kind: "img", ref: imgSrc };
+  }
+
+  async function readViewRef(baseDir, viewId, ref, kind) {
+    var rel = resolveViewRef(baseDir, ref);
+    if (rel === null) {
+      console.warn("custom view reference skipped (outside the view folder): " + ref);
+      return null;
+    }
+    if (kind === "img" && !/\.svg$/i.test(rel)) {
+      console.warn("custom view image skipped (only SVG can be inlined): " + rel);
+      return null;
+    }
+    try {
+      return await invoke("read_custom_view_asset", {
+        root: appState.projectRoot,
+        viewId: viewId,
+        relPath: rel,
+      });
+    } catch (err) {
+      console.warn("custom view asset not loaded: " + rel + " (" + err + ")");
+      return null;
+    }
+  }
+
+  function escapeClosingTag(text, tagName) {
+    return text.replace(new RegExp("</(" + tagName + ")", "gi"), "<\\/$1");
+  }
+
+  async function inlineViewAssets(html, entry, viewId) {
+    var baseDir = entry.indexOf("/") === -1 ? "" : entry.slice(0, entry.lastIndexOf("/") + 1);
+    var assetTags = /<(script|link|img)\b[^>]*>(?:\s*<\/script\s*>)?/gi;
+
+    var jobs = [];
+    html.replace(assetTags, function (tag, name) {
+      var asset = assetRef(tag, name);
+      if (asset !== null) jobs.push(asset);
+      return tag;
+    });
+
+    var loaded = {};
+    for (var i = 0; i < jobs.length; i++) {
+      var key = jobs[i].kind + "\n" + jobs[i].ref;
+      if (!Object.prototype.hasOwnProperty.call(loaded, key)) {
+        loaded[key] = await readViewRef(baseDir, viewId, jobs[i].ref, jobs[i].kind);
+      }
+    }
+
+    return html.replace(assetTags, function (tag, name) {
+      var asset = assetRef(tag, name);
+      if (asset === null) return tag;
+      var content = loaded[asset.kind + "\n" + asset.ref];
+      if (asset.kind === "script") {
+        if (content === null) return "";
+        var open = tag
+          .replace(/\s+src\s*=\s*(["'])[^"']*\1/i, "")
+          .replace(/<\/script\s*>$/i, "");
+        return open + escapeClosingTag(content, "script") + "</script>";
+      }
+      if (asset.kind === "style") {
+        return content === null ? "" : "<style>" + escapeClosingTag(content, "style") + "</style>";
+      }
+      if (content === null) {
+        return tag.replace(/\s+src\s*=\s*(["'])[^"']*\1/i, "");
+      }
+      return tag.replace(/(\ssrc\s*=\s*)(["'])[^"']*\2/i, function (_all, prefix, quote) {
+        return prefix + quote + "data:image/svg+xml;charset=utf-8," + encodeURIComponent(content) + quote;
+      });
+    });
+  }
+
   async function switchView(viewId) {
     appState.activeViewId = viewId;
     if (viewId === "__builtin__") {
@@ -183,11 +297,13 @@
       defaultPreset: view.default_preset || "nature-single",
     });
 
+    var entry = view.entry || "index.html";
     var html = await invoke("read_custom_view_asset", {
       root: appState.projectRoot,
       viewId: view.id,
-      relPath: view.entry || "index.html",
+      relPath: entry,
     });
+    html = await inlineViewAssets(html, entry, view.id);
     customViewFrame.srcdoc = window.RawViewBridge.injectBridgeIntoHtml(html);
     customViewFrame.onload = function () {
       bridge.registerIframe(customViewFrame);
@@ -198,10 +314,20 @@
     var trimmed = String(root || "").trim();
     if (!trimmed) return;
     var summary = await invoke("open_project", { root: trimmed });
-    var views = await invoke("list_custom_views", { root: trimmed });
+    var views = [];
+    var listError = "";
+    try {
+      views = await invoke("list_custom_views", { root: trimmed });
+    } catch (err) {
+      // A broken custom view must not stop the project from opening; the built-in inventory still works.
+      listError = String(err && err.message ? err.message : err);
+    }
 
     appState.projectRoot = summary.root || trimmed;
     appState.customViews = Array.isArray(views) ? views : [];
+    if (listError) {
+      plotMeta.textContent = "Custom views not loaded: " + listError;
+    }
 
     var parts = appState.projectRoot.split(/[\\/]+/).filter(Boolean);
     bridge.setContext({

@@ -467,3 +467,36 @@ explorer_views:
     #expect(reloaded?.developerMode == true)
     #expect(reloaded?.dataRoot == "data/raw")
 }
+
+// #128 bugfix: a stale custom view reference must not drop the other settings.
+@Test(.globalConfigIsolated) func staleCustomViewReferenceKeepsOtherSettings() throws {
+    let root = try makeSettingsProject([".raw-viewer/config.yaml": """
+        schema_version: 1
+        data_root: "data/raw"
+        default_view: "gone-view"
+        developer_mode: true
+        explorer_views:
+          - "gone-too"
+        """ + "\n"])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    // The view folder for "gone-view" does not exist. Loading must still succeed.
+    let loaded = try ProjectSettingsStore.load(projectRoot: root)
+    #expect(loaded?.developerMode == true, "developer_mode was dropped with the stale reference")
+    #expect(loaded?.dataRoot == "data/raw")
+    #expect(loaded?.defaultView == "gone-view")
+    #expect(loaded?.customViews == ["gone-too"])
+}
+
+@Test(.globalConfigIsolated) func unresolvedCustomViewReferencesNamesOnlyMissingIDs() throws {
+    let settings = ProjectSettings(
+        dataRoot: "data/raw", defaultView: "gone-view", defaultPreset: "nature-single",
+        developerMode: false, explorerViews: [], customViews: ["gone-too", "crossbar-6x6"])
+    let missing = ProjectSettingsStore.unresolvedCustomViewReferences(settings, discoveredIDs: ["crossbar-6x6"])
+    #expect(missing == ["gone-view", "gone-too"])
+
+    let tree = ProjectSettings(
+        dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single",
+        developerMode: false, explorerViews: [], customViews: ["crossbar-6x6"])
+    #expect(ProjectSettingsStore.unresolvedCustomViewReferences(tree, discoveredIDs: ["crossbar-6x6"]).isEmpty)
+}
