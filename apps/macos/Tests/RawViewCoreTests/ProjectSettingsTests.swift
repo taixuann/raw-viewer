@@ -566,3 +566,57 @@ explorer_views:
     #expect(reloaded?.customViews == ["a\"b", "ok-view"], "save must write the id so load returns it")
     #expect(reloaded?.dataRoot == "data/raw")
 }
+
+// #130 repair 3: every value save() writes must load back to the same value through the
+// Swift loader (the Rust loader is checked on the same strings in core/tests/custom_views.rs).
+@Test(.globalConfigIsolated) func savedValuesRoundTripThroughSwiftLoad() throws {
+    let cases: [(comment: String, settings: ProjectSettings)] = [
+        ("default_view quote", ProjectSettings(dataRoot: "data/raw", defaultView: "a\"b", defaultPreset: "nature-single", developerMode: false, explorerViews: [])),
+        ("default_view backslash", ProjectSettings(dataRoot: "data/raw", defaultView: "a\\b", defaultPreset: "nature-single", developerMode: false, explorerViews: [])),
+        ("default_view tab", ProjectSettings(dataRoot: "data/raw", defaultView: "a\tb", defaultPreset: "nature-single", developerMode: false, explorerViews: [])),
+        ("default_view newline", ProjectSettings(dataRoot: "data/raw", defaultView: "a\nb", defaultPreset: "nature-single", developerMode: false, explorerViews: [])),
+        ("default_view unicode", ProjectSettings(dataRoot: "data/raw", defaultView: "中😀\u{2028}", defaultPreset: "nature-single", developerMode: false, explorerViews: [])),
+        ("default_view empty", ProjectSettings(dataRoot: "data/raw", defaultView: "", defaultPreset: "nature-single", developerMode: false, explorerViews: [])),
+        ("default_view colon space", ProjectSettings(dataRoot: "data/raw", defaultView: "a: b", defaultPreset: "nature-single", developerMode: false, explorerViews: [])),
+        ("explorer id quote", ProjectSettings(dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single", developerMode: false, explorerViews: [], customViews: ["a\"b"])),
+        ("explorer id backslash", ProjectSettings(dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single", developerMode: false, explorerViews: [], customViews: ["a\\b"])),
+        ("explorer id tab", ProjectSettings(dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single", developerMode: false, explorerViews: [], customViews: ["a\tb"])),
+        ("explorer id unicode", ProjectSettings(dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single", developerMode: false, explorerViews: [], customViews: ["中"])),
+        ("explorer id colon", ProjectSettings(dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single", developerMode: false, explorerViews: [], customViews: ["a:b", "a :b", "a:"])),
+        ("tree_grouping quote and backslash", ProjectSettings(dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single", developerMode: false, explorerViews: [], treeGrouping: ["a\"b", "x\\y"])),
+    ]
+    for (comment, settings) in cases {
+        let root = try makeSettingsProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try ProjectSettingsStore.save(settings, projectRoot: root)
+        let loaded = try ProjectSettingsStore.load(projectRoot: root)
+        #expect(loaded?.defaultView == settings.defaultView, "\(comment): default_view must load back")
+        #expect(loaded?.customViews == settings.customViews, "\(comment): explorer ids must load back")
+        #expect(loaded?.treeGrouping == settings.treeGrouping, "\(comment): tree_grouping must load back")
+    }
+}
+
+// #130 repair 3: a value that load reads but no loader accepts back (control characters
+// other than tab and newline, an empty explorer id, ": " in an explorer id) is refused
+// by save with nothing written.
+@Test(.globalConfigIsolated) func saveRefusesValuesThatLoadCannotReadBackAndWritesNothing() throws {
+    let cases: [(comment: String, settings: ProjectSettings)] = [
+        ("default_view 0x01", ProjectSettings(dataRoot: "data/raw", defaultView: "a\u{1}b", defaultPreset: "nature-single", developerMode: false, explorerViews: [])),
+        ("default_view 0x7F", ProjectSettings(dataRoot: "data/raw", defaultView: "a\u{7F}b", defaultPreset: "nature-single", developerMode: false, explorerViews: [])),
+        ("default_view carriage return", ProjectSettings(dataRoot: "data/raw", defaultView: "a\rb", defaultPreset: "nature-single", developerMode: false, explorerViews: [])),
+        ("default_preset 0x01", ProjectSettings(dataRoot: "data/raw", defaultView: "tree", defaultPreset: "x\u{1}", developerMode: false, explorerViews: [])),
+        ("explorer id empty", ProjectSettings(dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single", developerMode: false, explorerViews: [], customViews: [""])),
+        ("explorer id colon space", ProjectSettings(dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single", developerMode: false, explorerViews: [], customViews: ["a: b"])),
+        ("explorer id 0x01", ProjectSettings(dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single", developerMode: false, explorerViews: [], customViews: ["a\u{1}b"])),
+        ("tree_grouping 0x7F", ProjectSettings(dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single", developerMode: false, explorerViews: [], treeGrouping: ["a\u{7F}"])),
+    ]
+    for (comment, settings) in cases {
+        let root = try makeSettingsProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        #expect(throws: ProjectSettingsError.self, "\(comment): save must refuse") {
+            try ProjectSettingsStore.save(settings, projectRoot: root)
+        }
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(".raw-viewer/config.yaml").path),
+                "\(comment): a refused save must write nothing")
+    }
+}

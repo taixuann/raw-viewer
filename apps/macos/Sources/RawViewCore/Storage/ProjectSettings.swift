@@ -239,6 +239,14 @@ public enum ProjectSettingsStore {
         guard Set(settings.customViews).count == settings.customViews.count else {
             throw ProjectSettingsError(reason: "explorer_views must not repeat a custom view id.")
         }
+        for customID in settings.customViews {
+            try validateCustomViewID(customID)
+        }
+        try validateYAMLText(settings.defaultView, field: "default_view")
+        try validateYAMLText(settings.defaultPreset, field: "default_preset")
+        for field in settings.treeGrouping ?? [] {
+            try validateYAMLText(field, field: "tree_grouping")
+        }
         for view in settings.explorerViews {
             try validateViewToken(view.grammarID, field: "explorer_views grammar_id")
             try validateViewToken(view.variable, field: "explorer_views variable")
@@ -373,7 +381,7 @@ public enum ProjectSettingsStore {
         var text = "schema_version: \(currentSchemaVersion)\n"
             + "data_root: \"\(settings.dataRoot)\"\n"
             + "default_view: \(yamlQuoted(settings.defaultView))\n"
-            + "default_preset: \"\(settings.defaultPreset)\"\n"
+            + "default_preset: \(yamlQuoted(settings.defaultPreset))\n"
             + "developer_mode: \(settings.developerMode ? "true" : "false")\n"
         if settings.explorerViews.isEmpty && settings.customViews.isEmpty {
             text += "explorer_views: []\n"
@@ -407,7 +415,7 @@ public enum ProjectSettingsStore {
         if let treeGrouping = settings.treeGrouping, !treeGrouping.isEmpty {
             text += "tree_grouping:\n"
             for field in treeGrouping {
-                text += "  - \"\(field)\"\n"
+                text += "  - \(yamlQuoted(field))\n"
             }
         }
         return text
@@ -422,9 +430,33 @@ public enum ProjectSettingsStore {
         return try parseConfig(text: text)
     }
 
-    /// Writes a value as a double-quoted YAML scalar. Load accepts any YAML string (as the
-    /// Rust reader does), so save must write any value that load can return: a quote and a
-    /// backslash are escaped, and a control character is written as an escape.
+    /// Refuses a value that save() cannot write as a double-quoted YAML scalar that both
+    /// loaders read back. Control characters other than tab and newline are refused: the
+    /// quoted form has no escape both loaders accept for them (`\x01` and `\x7F` are
+    /// rejected as unsupported escapes), so the write fails instead of producing a file
+    /// that load cannot read.
+    static func validateYAMLText(_ value: String, field: String) throws {
+        guard !value.unicodeScalars.contains(where: {
+            ($0.value < 0x20 && $0 != "\t" && $0 != "\n") || $0.value == 0x7F
+        }) else {
+            throw ProjectSettingsError(reason: "\(field) must not contain control characters other than tab and newline.")
+        }
+    }
+
+    /// An explorer custom view id that both loaders read back: nonempty (both loaders reject
+    /// an empty entry) and without ": " (both loaders reject `key: value`-shaped list items).
+    static func validateCustomViewID(_ id: String) throws {
+        try validateYAMLText(id, field: "explorer_views custom view id")
+        guard !id.isEmpty else {
+            throw ProjectSettingsError(reason: "explorer_views custom view id must not be empty.")
+        }
+        guard !id.contains(": ") else {
+            throw ProjectSettingsError(reason: "explorer_views custom view id \"\(id)\" must not contain \": \".")
+        }
+    }
+
+    /// Writes a value as a double-quoted YAML scalar. Callers validate first (validateYAMLText),
+    /// so the only escapes written are the ones both loaders read: quote, backslash, tab, newline.
     static func yamlQuoted(_ value: String) -> String {
         var out = "\""
         for scalar in value.unicodeScalars {
@@ -433,13 +465,7 @@ public enum ProjectSettingsStore {
             case "\\": out += "\\\\"
             case "\t": out += "\\t"
             case "\n": out += "\\n"
-            case "\r": out += "\\r"
-            default:
-                if scalar.value < 0x20 || scalar.value == 0x7F {
-                    out += String(format: "\\x%02X", scalar.value)
-                } else {
-                    out.unicodeScalars.append(scalar)
-                }
+            default: out.unicodeScalars.append(scalar)
             }
         }
         return out + "\""
@@ -496,9 +522,9 @@ public enum ProjectSettingsStore {
         } else {
             dataRoot = "data/raw"
         }
-        // A value that save() would refuse loads as tree, so load and save agree and the
-        // file is not rewritten by load. Rust keeps the raw value; the view simply does not exist.
-        // A present key keeps its value, including an empty string (Rust keeps "" too).
+        // A present key keeps its scalar value as load reads it, including "" (Rust keeps ""
+        // too). Load never rewrites the file. A value that save() refuses (for example a control
+        // character from a hand-edited file) stays as read; a later save() refuses it with an error.
         let defaultView = root.value(for: "default_view").map { $0.scalarValue ?? "" } ?? "tree"
         let defaultPreset = root.value(for: "default_preset")?.scalarValue ?? "nature-single"
         var developerMode = false

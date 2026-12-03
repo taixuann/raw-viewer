@@ -208,7 +208,9 @@ test("external srcset, iframe src and CSS url() are neutralised, local SVG still
   assert.ok(out.srcdoc.includes("data:image/svg+xml"), "local SVG is still inlined");
 });
 
-test("data: URIs in srcset, iframe src and CSS url() are kept", async () => {
+// #130 repair 3: data: URIs in srcset and CSS url() are kept. An iframe src is never kept:
+// a data:text/html document is a nested page that can fetch on its own (changed from r2).
+test("data: URIs in srcset and CSS url() are kept; an iframe data: document is removed", async () => {
   const png = "data:image/png;base64,iVBORw0KGgo=";
   const frame = "data:text/html;base64,PGgxPmk8L2gxPg==";
   const html = [
@@ -222,5 +224,65 @@ test("data: URIs in srcset, iframe src and CSS url() are kept", async () => {
   const out = await openView({ files: { ...VIEW_FILES, "crossbar/ui/index.html": html } });
   assert.ok(out.srcdoc.includes("url(" + png + ")"), "data: URI in CSS url() kept");
   assert.ok(out.srcdoc.includes('srcset="' + png + ' 1x"'), "data: URI in srcset kept");
-  assert.ok(out.srcdoc.includes('src="' + frame + '"'), "data: URI in iframe src kept");
+  assert.ok(!out.srcdoc.includes("data:text/html"), "iframe data: document removed: " + out.srcdoc);
+});
+
+// #130 repair 3: the forms the security and change reviewers probed (cases A-Q, plus the
+// entity and comment forms). Each page must reach the srcdoc without any external target.
+async function srcdocFor(html) {
+  const out = await openView({ files: { ...VIEW_FILES, "crossbar/ui/index.html": html } });
+  return out.srcdoc;
+}
+
+const EXTERNAL_FORMS = [
+  ["A unquoted script src", "<script src=https://evil.example/a.js></script>"],
+  ["B unquoted img src", "<img src=https://evil.example/b.png>"],
+  ["C unquoted link stylesheet", "<link rel=stylesheet href=https://evil.example/c.css>"],
+  ["D link preload as script", '<link rel="preload" as="script" href="https://evil.example/d.js">'],
+  ["E CSS hex escape in url()", '<style>.e{background:url(ht\\74 tps://evil.example/e.png)}</style>'],
+  ["F CSS @import string", '<style>@import "https://evil.example/f.css";</style>'],
+  ["G CSS image-set string", '<style>.g{background:image-set("https://evil.example/g.png" 1x)}</style>'],
+  ["H CSS url with paren in quotes", '<style>.h{background:url("https://evil.example/)x.png")}</style>'],
+  ["I inline style url", '<div style="background:url(https://evil.example/i.png)"></div>'],
+  ["J unquoted srcset", "<img srcset=https://evil.example/j.png 1x src=logo.svg>"],
+  ["K object data", '<object data="https://evil.example/k.svg"></object>'],
+  ["L video src", '<video src="https://evil.example/l.mp4"></video>'],
+  ["M SVG image href", '<svg><image href="https://evil.example/m.png"></image></svg>'],
+  ["N meta refresh", '<meta http-equiv="refresh" content="0;url=https://evil.example/n">'],
+  ["O iframe data document", '<iframe src="data:text/html;base64,PHNjcmlwdCBzcmM9Imh0dHBzOi8vZXZpbC5leGFtcGxlL28iPjwvc2NyaXB0Pg=="></iframe>'],
+  ["P iframe srcdoc", '<iframe srcdoc="&lt;img src=https://evil.example/p.png&gt;"></iframe>'],
+  ["Q quoted script src", '<script src="https://evil.example/q.js"></script>'],
+  ["R entity-encoded scheme", '<img src="&#104;ttps://evil.example/r.png">'],
+  ["S base href", '<base href="https://evil.example/">'],
+  ["T embed src", '<embed src="https://evil.example/t.swf">'],
+  ["U input image src", '<input type="image" src="https://evil.example/u.png">'],
+  ["V audio source src", '<audio><source src="https://evil.example/v.mp3"></audio>'],
+  ["W video poster", '<video poster="https://evil.example/w.png"></video>'],
+  ["X link icon href", '<link rel="icon" href="https://evil.example/x.ico">'],
+  ["Y CSS @import without quotes", "<style>@import url(https://evil.example/y.css);</style>"],
+  ["Z CSS url in comment-split escape", "<style>.z{background:u\\rl(https://evil.example/z.png)}</style>"],
+  ["AA tag hidden after comment", "<!-- <p> --><img src=https://evil.example/aa.png>"],
+  ["AB img inside style element", "<style><img src=https://evil.example/ab.png></style>"],
+  ["AC svg use external href", '<svg><use href="https://evil.example/ac.svg#x"></use></svg>'],
+  ["AD stylesheet from data URI", '<link rel="stylesheet" href="data:text/css,@import%20url(https://evil.example/ad.css)">'],
+];
+
+for (const [label, html] of EXTERNAL_FORMS) {
+  test("external target removed: " + label, async () => {
+    const srcdoc = await srcdocFor(html);
+    assert.ok(!/evil\.example/.test(srcdoc), label + " left a target in the srcdoc: " + srcdoc);
+  });
+}
+
+test("local use href fragments and the local stylesheet keep working", async () => {
+  const srcdoc = await srcdocFor('<svg><use href="#icon"></use></svg><link rel="stylesheet" href="style.css">');
+  assert.ok(srcdoc.includes('href="#icon"'), "fragment href kept");
+  assert.ok(srcdoc.includes("<style>body{color:red}</style>"), "local stylesheet inlined");
+});
+
+test("a local stylesheet's external url() is removed before it is inlined", async () => {
+  const files = { ...VIEW_FILES, "crossbar/ui/style.css": "@import 'https://evil.example/s.css';.s{background:url(https://evil.example/s.png)}" };
+  const out = await openView({ files });
+  assert.ok(!/evil\.example/.test(out.srcdoc), "local CSS target left: " + out.srcdoc);
+  assert.ok(out.srcdoc.includes("<style>"), "the local stylesheet is still inlined");
 });

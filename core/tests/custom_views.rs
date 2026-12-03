@@ -498,3 +498,72 @@ fn parity_custom_view_reference_quote_and_backslash() {
     assert_eq!(config.explorer_views, vec!["x\\y".to_string()]);
     assert_eq!(config.data_root, "data/raw", "other settings still apply");
 }
+
+/// #130 repair 3: the Rust loader reads back every value the Swift save writes. These are
+/// the same strings as savedValuesRoundTripThroughSwiftLoad in ProjectSettingsTests.swift.
+#[test]
+fn parity_rust_load_reads_back_every_value_swift_save_writes() {
+    let default_views: &[(&str, &str)] = &[
+        (r#"default_view: "a\"b""#, "a\"b"),
+        (r#"default_view: "a\\b""#, "a\\b"),
+        (r#"default_view: "a\tb""#, "a\tb"),
+        (r#"default_view: "a\nb""#, "a\nb"),
+        ("default_view: \"中😀\u{2028}\"", "中😀\u{2028}"),
+        (r#"default_view: """#, ""),
+        (r#"default_view: "a: b""#, "a: b"),
+    ];
+    for (line, expected) in default_views {
+        let project = TempProject::new("parity-save-default-view");
+        fs::write(
+            project.root.join(".raw-viewer/config.yaml"),
+            format!("schema_version: 1\ndata_root: \"data/raw\"\n{line}\n"),
+        )
+        .expect("write config.yaml");
+        let explorer =
+            Explorer::open(&project.root).unwrap_or_else(|err| panic!("{line} must load: {err:?}"));
+        assert_eq!(explorer.project.config.default_view, *expected, "{line}");
+    }
+
+    let explorer_ids: &[(&str, &str)] = &[
+        (r#"  - "a\"b""#, "a\"b"),
+        (r#"  - "a\\b""#, "a\\b"),
+        (r#"  - "a\tb""#, "a\tb"),
+        ("  - \"中\"", "中"),
+        (r#"  - "a:b""#, "a:b"),
+        (r#"  - "a :b""#, "a :b"),
+        (r#"  - "a:""#, "a:"),
+    ];
+    for (line, expected) in explorer_ids {
+        let project = TempProject::new("parity-save-explorer-id");
+        fs::write(
+            project.root.join(".raw-viewer/config.yaml"),
+            format!("schema_version: 1\ndata_root: \"data/raw\"\nexplorer_views:\n{line}\n"),
+        )
+        .expect("write config.yaml");
+        let explorer =
+            Explorer::open(&project.root).unwrap_or_else(|err| panic!("{line} must load: {err:?}"));
+        assert_eq!(
+            explorer.project.config.explorer_views,
+            vec![expected.to_string()],
+            "{line}"
+        );
+    }
+}
+
+/// #130 repair 3: the two explorer ids that save() refuses are also refused by the Rust
+/// loader, so refusing them keeps save and load in agreement.
+#[test]
+fn parity_rust_load_rejects_the_explorer_ids_save_refuses() {
+    for line in [r#"  - "a: b""#, r#"  - """#] {
+        let project = TempProject::new("parity-refused-explorer-id");
+        fs::write(
+            project.root.join(".raw-viewer/config.yaml"),
+            format!("schema_version: 1\ndata_root: \"data/raw\"\nexplorer_views:\n{line}\n"),
+        )
+        .expect("write config.yaml");
+        assert!(
+            Explorer::open(&project.root).is_err(),
+            "{line} must be rejected"
+        );
+    }
+}

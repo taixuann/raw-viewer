@@ -175,25 +175,312 @@
     return stack.length > 0 ? stack.join("/") : null;
   }
 
-  function htmlAttr(tag, name) {
-    var m = new RegExp("\\s" + name + "\\s*=\\s*([\"'])(.*?)\\1", "i").exec(tag);
-    return m ? m[2] : null;
+  // Reference checks. A reference is read the way the browser reads it: HTML character
+  // references are decoded, tabs and newlines are dropped, and edge control characters are
+  // trimmed. Only data: is kept as written. Every other target is removed, or replaced by the
+  // view's own file when that file is inlined.
+  var NAMED_ENTITIES = {
+    amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", colon: ":", sol: "/", period: ".",
+    comma: ",", semi: ";", lpar: "(", rpar: ")", num: "#", quest: "?", equals: "=",
+    excl: "!", percnt: "%", plus: "+", tab: "\t", newline: "\n",
+  };
+
+  function decodeEntities(text) {
+    return String(text).replace(/&(?:#[xX]([0-9a-fA-F]+);?|#([0-9]+);?|([a-zA-Z]+);)/g, function (all, hex, dec, name) {
+      if (name !== undefined) {
+        return Object.prototype.hasOwnProperty.call(NAMED_ENTITIES, name) ? NAMED_ENTITIES[name] : all;
+      }
+      var code = hex !== undefined ? parseInt(hex, 16) : parseInt(dec, 10);
+      if (!(code > 0 && code <= 0x10ffff) || (code >= 0xd800 && code <= 0xdfff)) return "�";
+      return String.fromCodePoint(code);
+    });
   }
 
-  function isStylesheet(tag) {
-    return /\brel\s*=\s*["'][^"']*stylesheet/i.test(tag);
+  // The URL as the browser sees it.
+  function normalizeUrl(value) {
+    return decodeEntities(value).replace(/[\t\n\r]/g, "").replace(/^[\u0000- ]+|[\u0000- ]+$/g, "");
   }
 
-  function assetRef(tag, name) {
-    var lower = name.toLowerCase();
-    var kind = lower === "script" ? "script" : lower === "link" ? "style" : "img";
-    var ref = null;
-    if (kind === "script") ref = htmlAttr(tag, "src");
-    else if (kind === "style") ref = isStylesheet(tag) ? htmlAttr(tag, "href") : null;
-    else ref = htmlAttr(tag, "src");
-    // data: URIs are not view files. They render as they did in v0.4.0, so they are left intact.
-    if (ref === null || /^data:/i.test(ref.trim())) return null;
-    return { kind: kind, ref: ref };
+  function isDataUrl(value) {
+    return /^data:/i.test(normalizeUrl(value));
+  }
+
+  // Raster images only: an SVG document loaded through object or embed can fetch on its own.
+  function isRasterDataUrl(value) {
+    return /^data:image\/(png|jpe?g|gif|webp)[;,]/i.test(normalizeUrl(value));
+  }
+
+  function isFragmentUrl(value) {
+    return normalizeUrl(value).charAt(0) === "#";
+  }
+
+  // Decoded value of the first attribute with this name, or null. The browser also uses the first.
+  function attrOf(tag, name) {
+    for (var i = 0; i < tag.attrs.length; i++) {
+      if (tag.attrs[i].name === name) return tag.attrs[i].value;
+    }
+    return null;
+  }
+
+  function isStylesheetRel(tag) {
+    var rel = attrOf(tag, "rel");
+    return rel !== null && decodeEntities(rel).toLowerCase().split(/\s+/).indexOf("stylesheet") !== -1;
+  }
+
+  // The local file a tag inlines, or null. Data and external targets are not local files.
+  function localJob(tag) {
+    if (tag.name === "script") {
+      var src = attrOf(tag, "src");
+      if (src !== null && !isDataUrl(src)) return { kind: "script", ref: normalizeUrl(src) };
+    } else if (tag.name === "link" && isStylesheetRel(tag)) {
+      var href = attrOf(tag, "href");
+      if (href !== null && !isDataUrl(href)) return { kind: "style", ref: normalizeUrl(href) };
+    } else if (tag.name === "img") {
+      var imgSrc = attrOf(tag, "src");
+      if (imgSrc !== null && !isDataUrl(imgSrc)) return { kind: "img", ref: normalizeUrl(imgSrc) };
+    }
+    return null;
+  }
+
+  // An attribute as HTML text, with the value's & and " escaped.
+  function attrOut(rawName, value) {
+    return rawName + "=\"" + String(value).replace(/&/g, "&amp;").replace(/"/g, "&quot;") + "\"";
+  }
+
+  // Functions whose arguments can name a file: a string inside them is a URL.
+  var CSS_URL_FUNCTIONS = { url: true, "image-set": true, "-webkit-image-set": true, image: true, src: true, "cross-fade": true };
+
+  function decodeCssEscapes(text) {
+    return text.replace(/\\([0-9a-fA-F]{1,6})[ \t\n\r\f]?|\\([\s\S])/g, function (all, hex, ch) {
+      if (hex === undefined) return ch;
+      var code = parseInt(hex, 16);
+      if (!(code > 0 && code <= 0x10ffff) || (code >= 0xd800 && code <= 0xdfff)) return "�";
+      return String.fromCodePoint(code);
+    });
+  }
+
+  // Takes a decoded CSS URL value.
+  function isDataCss(target) {
+    return /^data:/i.test(target.replace(/[\t\n\r]/g, "").replace(/^[\u0000- ]+/, ""));
+  }
+
+  // Index just past a CSS identifier (escapes included), starting at start.
+  function cssIdentEnd(css, start) {
+    var j = start;
+    while (j < css.length) {
+      var c = css.charAt(j);
+      if (c === "\\") {
+        if (j + 1 >= css.length || /[\n\r\f]/.test(css.charAt(j + 1))) break;
+        var hex = /^[0-9a-fA-F]{1,6}[ \t\n\r\f]?/.exec(css.slice(j + 1, j + 8));
+        j += 1 + (hex ? hex[0].length : 1);
+      } else if (/[a-zA-Z0-9_\-\u0080-￿]/.test(c)) {
+        j++;
+      } else {
+        break;
+      }
+    }
+    return j;
+  }
+
+  // Index just past the quoted string that starts at start (or the end of the text).
+  function cssStringEnd(css, start) {
+    var quote = css.charAt(start);
+    var j = start + 1;
+    while (j < css.length) {
+      var c = css.charAt(j);
+      if (c === "\\") {
+        j += 2;
+      } else if (c === quote) {
+        return j + 1;
+      } else if (c === "\n") {
+        return j;
+      } else {
+        j++;
+      }
+    }
+    return css.length;
+  }
+
+  // The decoded value of a quoted CSS string literal.
+  function cssStringValue(literal) {
+    var body = literal.slice(1);
+    if (body.length > 0 && body.charAt(body.length - 1) === literal.charAt(0)) body = body.slice(0, -1);
+    return decodeCssEscapes(body);
+  }
+
+  // CSS as the browser tokenizes it, so escapes and comments are handled the way the browser
+  // handles them. A url() with an external target becomes url(). @import rules are removed.
+  // A string inside image-set() and similar functions is emptied unless it is data:.
+  function sanitizeCss(css) {
+    var out = "";
+    var stack = [];
+    var n = css.length;
+    var i = 0;
+    while (i < n) {
+      var ch = css.charAt(i);
+      if (ch === "/" && css.charAt(i + 1) === "*") {
+        var close = css.indexOf("*/", i + 2);
+        var commentEnd = close === -1 ? n : close + 2;
+        out += css.slice(i, commentEnd);
+        i = commentEnd;
+      } else if (ch === "\"" || ch === "'") {
+        var stringEnd = cssStringEnd(css, i);
+        var literal = css.slice(i, stringEnd);
+        var inUrlFunction = stack.some(function (name) { return CSS_URL_FUNCTIONS[name] === true; });
+        out += inUrlFunction && !isDataCss(cssStringValue(literal)) ? "\"\"" : literal;
+        i = stringEnd;
+      } else if (ch === "@") {
+        var atEnd = cssIdentEnd(css, i + 1);
+        if (decodeCssEscapes(css.slice(i + 1, atEnd)).toLowerCase() === "import") {
+          var j = atEnd;
+          while (j < n && css.charAt(j) !== ";") {
+            var cj = css.charAt(j);
+            if (cj === "\\") j += 2;
+            else if (cj === "\"" || cj === "'") j = cssStringEnd(css, j);
+            else j++;
+          }
+          i = Math.min(n, j + 1);
+        } else {
+          out += css.slice(i, Math.max(atEnd, i + 1));
+          i = Math.max(atEnd, i + 1);
+        }
+      } else if (/[a-zA-Z_\-\u0080-￿\\]/.test(ch) && cssIdentEnd(css, i) > i) {
+        var identEnd = cssIdentEnd(css, i);
+        var name = decodeCssEscapes(css.slice(i, identEnd)).toLowerCase();
+        if (css.charAt(identEnd) !== "(") {
+          out += css.slice(i, identEnd);
+          i = identEnd;
+        } else if (name === "url") {
+          var k = identEnd + 1;
+          while (k < n && /\s/.test(css.charAt(k))) k++;
+          var target;
+          if (css.charAt(k) === "\"" || css.charAt(k) === "'") {
+            var quotedEnd = cssStringEnd(css, k);
+            target = cssStringValue(css.slice(k, quotedEnd));
+            k = quotedEnd;
+            while (k < n && css.charAt(k) !== ")") k++;
+          } else {
+            var unquotedStart = k;
+            while (k < n && css.charAt(k) !== ")") k += css.charAt(k) === "\\" ? 2 : 1;
+            target = decodeCssEscapes(css.slice(unquotedStart, k).trim());
+          }
+          var urlStop = Math.min(n, k + 1);
+          out += isDataCss(target) ? css.slice(i, urlStop) : "url()";
+          i = urlStop;
+        } else {
+          stack.push(name);
+          out += css.slice(i, identEnd + 1);
+          i = identEnd + 1;
+        }
+      } else if (ch === "(") {
+        stack.push("");
+        out += ch;
+        i++;
+      } else if (ch === ")") {
+        stack.pop();
+        out += ch;
+        i++;
+      } else {
+        out += ch;
+        i++;
+      }
+    }
+    return out;
+  }
+
+  // Style text that is inlined into a document. A "<" inside a style element can open markup
+  // in an SVG context, so such text is dropped whole.
+  function sanitizeStyleText(text) {
+    if (text.indexOf("<") !== -1) {
+      console.warn("custom view style dropped (it contains a \"<\" character)");
+      return "";
+    }
+    return sanitizeCss(text);
+  }
+
+  // Candidates of a srcset value, as the browser splits them: url and descriptors.
+  function srcsetCandidates(value) {
+    var out = [];
+    var s = value;
+    var n = s.length;
+    var i = 0;
+    while (i < n) {
+      while (i < n && /[\s,]/.test(s.charAt(i))) i++;
+      if (i >= n) break;
+      var start = i;
+      while (i < n && !/\s/.test(s.charAt(i))) i++;
+      var url = s.slice(start, i);
+      var descriptors = "";
+      if (/,$/.test(url)) {
+        url = url.replace(/,+$/, "");
+      } else {
+        var dStart = i;
+        var depth = 0;
+        while (i < n) {
+          var c = s.charAt(i);
+          if (c === "(") depth++;
+          else if (c === ")") depth--;
+          else if (c === "," && depth <= 0) break;
+          i++;
+        }
+        descriptors = s.slice(dStart, i).trim();
+        if (i < n) i++;
+      }
+      out.push({ url: url, descriptors: descriptors });
+    }
+    return out;
+  }
+
+  var URL_DATA_ONLY = {
+    poster: true, background: true, lowsrc: true, dynsrc: true, action: true,
+    formaction: true, codebase: true, archive: true, manifest: true, ping: true,
+  };
+
+  // One attribute of an opening tag: its text to keep, or null to remove it.
+  function attrRule(tag, a) {
+    var value = a.value;
+    if (a.name === "srcdoc") return null;
+    if (a.name === "style") {
+      var css = sanitizeCss(value);
+      return css === value ? a.raw : attrOut(a.rawName, css);
+    }
+    if (a.name === "srcset") {
+      var kept = srcsetCandidates(value)
+        .filter(function (c) { return isDataUrl(c.url); })
+        .map(function (c) { return c.url + (c.descriptors ? " " + c.descriptors : ""); });
+      return kept.length === 0 ? null : attrOut(a.rawName, kept.join(", "));
+    }
+    if (a.name === "href" || a.name === "xlink:href") {
+      if (tag.name === "a" || tag.name === "area") return a.raw;
+      return isDataUrl(value) || isFragmentUrl(value) ? a.raw : null;
+    }
+    if (a.name === "src" || a.name === "data") {
+      if (tag.name === "iframe" || tag.name === "frame") return null;
+      if (tag.name === "embed" || tag.name === "object") return isRasterDataUrl(value) ? a.raw : null;
+      return isDataUrl(value) ? a.raw : null;
+    }
+    if (URL_DATA_ONLY[a.name] === true) return isDataUrl(value) ? a.raw : null;
+    return a.raw;
+  }
+
+  // Attributes of an opening tag after the rules. srcOverride, when given, replaces the first src.
+  function attrParts(tag, srcOverride) {
+    var parts = [];
+    var overridden = false;
+    tag.attrs.forEach(function (a) {
+      if (a.name === "src" && srcOverride !== undefined) {
+        if (!overridden) parts.push(attrOut(a.rawName, srcOverride));
+        overridden = true;
+        return;
+      }
+      var kept = attrRule(tag, a);
+      if (kept !== null) parts.push(kept);
+    });
+    return parts;
+  }
+
+  function buildOpen(tag, parts) {
+    return "<" + tag.tagName + parts.map(function (p) { return " " + p; }).join("") + ">";
   }
 
   async function readViewRef(baseDir, viewId, ref, kind) {
@@ -222,49 +509,120 @@
     return text.replace(new RegExp("</(" + tagName + ")", "gi"), "<\\/$1");
   }
 
-  function isDataRef(ref) {
-    return /^data:/i.test(String(ref).trim());
+  // Walks the HTML in source order as the browser tokenizes it. Comments are dropped, since a
+  // browser never loads from them. The body of a script or style element is passed to visit as
+  // its own item (body: true). visit returns the text that replaces each item.
+  function rewriteHtml(html, visit) {
+    var TAG_START = /<(\/?)([a-zA-Z][^\s\/>]*)/y;
+    var out = "";
+    var i = 0;
+    var n = html.length;
+    while (i < n) {
+      var lt = html.indexOf("<", i);
+      if (lt === -1) {
+        out += html.slice(i);
+        break;
+      }
+      out += html.slice(i, lt);
+      i = lt;
+      if (html.startsWith("<!--", i)) {
+        var commentEnd = html.indexOf("-->", i + 4);
+        i = commentEnd === -1 ? n : commentEnd + 3;
+        continue;
+      }
+      TAG_START.lastIndex = i;
+      var start = TAG_START.exec(html);
+      if (start === null) {
+        var marker = html.charAt(i + 1);
+        if (marker !== "!" && marker !== "?" && marker !== "/") {
+          out += "<";
+          i++;
+          continue;
+        }
+        // A doctype is kept, since it selects the rendering mode. Other declarations and
+        // bogus comments are dropped, since a browser never loads from them.
+        var gt = html.indexOf(">", i);
+        var stop = gt === -1 ? n : gt + 1;
+        if (/^<!doctype/i.test(html.slice(i, i + 9))) out += html.slice(i, stop);
+        i = stop;
+        continue;
+      }
+      var pos = TAG_START.lastIndex;
+      var attrs = [];
+      while (pos < n) {
+        var c = html.charAt(pos);
+        if (/[\s\/]/.test(c)) {
+          pos++;
+          continue;
+        }
+        if (c === ">") {
+          pos++;
+          break;
+        }
+        var nameStart = pos;
+        pos++;
+        while (pos < n && !/[\s\/>=]/.test(html.charAt(pos))) pos++;
+        var attrName = html.slice(nameStart, pos);
+        var afterName = pos;
+        while (pos < n && /\s/.test(html.charAt(pos))) pos++;
+        var rawValue = null;
+        if (html.charAt(pos) === "=") {
+          pos++;
+          while (pos < n && /\s/.test(html.charAt(pos))) pos++;
+          var quote = html.charAt(pos);
+          if (quote === "\"" || quote === "'") {
+            var closeQuote = html.indexOf(quote, pos + 1);
+            rawValue = html.slice(pos + 1, closeQuote === -1 ? n : closeQuote);
+            pos = closeQuote === -1 ? n : closeQuote + 1;
+          } else {
+            var unquotedStart = pos;
+            while (pos < n && !/[\s>]/.test(html.charAt(pos))) pos++;
+            rawValue = html.slice(unquotedStart, pos);
+          }
+        } else {
+          pos = afterName;
+        }
+        attrs.push({
+          name: attrName.toLowerCase(),
+          rawName: attrName,
+          value: rawValue === null ? "" : decodeEntities(rawValue),
+          hasValue: rawValue !== null,
+          raw: html.slice(nameStart, pos),
+        });
+      }
+      var tag = {
+        name: start[2].toLowerCase(),
+        tagName: start[2],
+        closing: start[1] === "/",
+        attrs: attrs,
+        raw: html.slice(i, pos),
+      };
+      out += visit(tag);
+      i = pos;
+      if (!tag.closing && (tag.name === "script" || tag.name === "style")) {
+        var closer = new RegExp("</" + tag.name + "[\\s/>]", "ig");
+        closer.lastIndex = i;
+        var closing = closer.exec(html);
+        var bodyEnd = closing === null ? n : closing.index;
+        out += visit({ name: tag.name, body: true, raw: html.slice(i, bodyEnd) });
+        i = bodyEnd;
+      }
+    }
+    return out;
   }
 
-  function isExternalUrl(ref) {
-    var r = String(ref).trim();
-    return !isDataRef(r) && /^([a-zA-Z][a-zA-Z0-9+.-]*:|\/\/)/.test(r);
-  }
-
-  // srcset, iframe src and CSS url() can also fetch. They cannot be inlined, so srcset and
-  // iframe src keep only data: values, and CSS url() keeps everything except external targets.
-  function neutraliseExternalFetches(html) {
-    var out = html.replace(/<(img|source)\b[^>]*>/gi, function (tag) {
-      return tag.replace(/(\ssrcset\s*=\s*)(["'])(.*?)\2/i, function (all, prefix, quote, value) {
-        // Keep the value only if nothing is left after removing data: URIs and width/density descriptors.
-        var rest = value
-          .replace(/data:[^\s,]*(,[^\s,]*)?/gi, "")
-          .replace(/\s+\d+(\.\d+)?[wx]\b/gi, "")
-          .replace(/[\s,]/g, "");
-        return rest === "" ? all : "";
-      });
-    });
-    out = out.replace(/<iframe\b[^>]*>/gi, function (tag) {
-      return tag.replace(/(\ssrc\s*=\s*)(["'])(.*?)\2/i, function (all, prefix, quote, value) {
-        return isDataRef(value) ? all : "";
-      });
-    });
-    return out.replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, function (block) {
-      return block.replace(/url\(\s*(["']?)([^"')]*)\1\s*\)/gi, function (all, quote, target) {
-        return isExternalUrl(target) ? "url()" : all;
-      });
-    });
-  }
-
+  // Each local file is read once, through read_custom_view_asset. Every external or unsafe
+  // reference is removed, and every data: reference is kept as written.
   async function inlineViewAssets(html, entry, viewId) {
     var baseDir = entry.indexOf("/") === -1 ? "" : entry.slice(0, entry.lastIndexOf("/") + 1);
-    var assetTags = /<(script|link|img)\b[^>]*>(?:\s*<\/script\s*>)?/gi;
 
     var jobs = [];
-    html.replace(assetTags, function (tag, name) {
-      var asset = assetRef(tag, name);
-      if (asset !== null) jobs.push(asset);
-      return tag;
+    rewriteHtml(html, function (tag) {
+      if (!(tag.body || tag.closing)) {
+        var job = localJob(tag);
+        if (job !== null) jobs.push(job);
+      }
+      return "";
     });
 
     var loaded = {};
@@ -275,26 +633,52 @@
       }
     }
 
-    return html.replace(assetTags, function (tag, name) {
-      var asset = assetRef(tag, name);
-      if (asset === null) return tag;
-      var content = loaded[asset.kind + "\n" + asset.ref];
-      if (asset.kind === "script") {
-        if (content === null) return "";
-        var open = tag
-          .replace(/\s+src\s*=\s*(["'])[^"']*\1/i, "")
-          .replace(/<\/script\s*>$/i, "");
-        return open + escapeClosingTag(content, "script") + "</script>";
+    function loadedFor(job) {
+      var content = loaded[job.kind + "\n" + job.ref];
+      return content === undefined ? null : content;
+    }
+
+    // True while the body and closing tag of a script whose file is inlined are being skipped.
+    var dropBody = false;
+
+    function sanitizeOpenTag(tag) {
+      var job = localJob(tag);
+      if (tag.name === "base") return "";
+      var equiv = attrOf(tag, "http-equiv");
+      if (tag.name === "meta" && equiv !== null && equiv.trim().toLowerCase() === "refresh") return "";
+      if (tag.name === "script" && job !== null) {
+        var script = loadedFor(job);
+        dropBody = true;
+        if (script === null) return "";
+        return buildOpen(tag, attrParts(tag)) + escapeClosingTag(script, "script") + "</script>";
       }
-      if (asset.kind === "style") {
-        return content === null ? "" : "<style>" + escapeClosingTag(content, "style") + "</style>";
+      if (tag.name === "link" && isStylesheetRel(tag)) {
+        var sheet = job === null ? null : loadedFor(job);
+        return sheet === null ? "" : "<style>" + escapeClosingTag(sanitizeStyleText(sheet), "style") + "</style>";
       }
-      if (content === null) {
-        return tag.replace(/\s+src\s*=\s*(["'])[^"']*\1/i, "");
+      if (tag.name === "img" && job !== null) {
+        var image = loadedFor(job);
+        if (image !== null) {
+          return buildOpen(tag, attrParts(tag, "data:image/svg+xml;charset=utf-8," + encodeURIComponent(image)));
+        }
       }
-      return tag.replace(/(\ssrc\s*=\s*)(["'])[^"']*\2/i, function (_all, prefix, quote) {
-        return prefix + quote + "data:image/svg+xml;charset=utf-8," + encodeURIComponent(content) + quote;
-      });
+      return buildOpen(tag, attrParts(tag));
+    }
+
+    return rewriteHtml(html, function (tag) {
+      if (tag.body) {
+        if (dropBody) return "";
+        return tag.name === "style" ? sanitizeStyleText(tag.raw) : tag.raw;
+      }
+      if (tag.closing) {
+        if (dropBody && tag.name === "script") {
+          dropBody = false;
+          return "";
+        }
+        return tag.raw;
+      }
+      dropBody = false;
+      return sanitizeOpenTag(tag);
     });
   }
 
@@ -335,7 +719,7 @@
       viewId: view.id,
       relPath: entry,
     });
-    html = neutraliseExternalFetches(await inlineViewAssets(html, entry, view.id));
+    html = await inlineViewAssets(html, entry, view.id);
     customViewFrame.srcdoc = window.RawViewBridge.injectBridgeIntoHtml(html);
     customViewFrame.onload = function () {
       bridge.registerIframe(customViewFrame);
