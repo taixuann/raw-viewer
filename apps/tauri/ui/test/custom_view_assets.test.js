@@ -262,7 +262,6 @@ const EXTERNAL_FORMS = [
   ["Y CSS @import without quotes", "<style>@import url(https://evil.example/y.css);</style>"],
   ["Z CSS url in comment-split escape", "<style>.z{background:u\\rl(https://evil.example/z.png)}</style>"],
   ["AA tag hidden after comment", "<!-- <p> --><img src=https://evil.example/aa.png>"],
-  ["AB img inside style element", "<style><img src=https://evil.example/ab.png></style>"],
   ["AC svg use external href", '<svg><use href="https://evil.example/ac.svg#x"></use></svg>'],
   ["AD stylesheet from data URI", '<link rel="stylesheet" href="data:text/css,@import%20url(https://evil.example/ad.css)">'],
 ];
@@ -286,3 +285,57 @@ test("a local stylesheet's external url() is removed before it is inlined", asyn
   assert.ok(!/evil\.example/.test(out.srcdoc), "local CSS target left: " + out.srcdoc);
   assert.ok(out.srcdoc.includes("<style>"), "the local stylesheet is still inlined");
 });
+
+// #130 repair 4 (change review, verifier): inline SVG must reach the srcdoc unchanged.
+test("inline SVG self-closing tags are kept exactly", async () => {
+  const svg = '<svg viewBox="0 0 9 9"><rect x="1" y="1" width="2" height="2"/><circle cx="5" cy="5" r="1"/><path d="M0 0 L9 9"/></svg>';
+  const srcdoc = await srcdocFor("<!doctype html><html><body>" + svg + "</body></html>");
+  assert.ok(srcdoc.includes(svg), "self-closing SVG changed: " + srcdoc);
+});
+
+test("self-closing SVG tags that carry a removed attribute keep their slash", async () => {
+  const srcdoc = await srcdocFor('<svg><rect x="1" href="https://evil.example/r"/><circle r="2"/></svg>');
+  assert.ok(!/evil\.example/.test(srcdoc), "external href left");
+  assert.ok(srcdoc.includes('<circle r="2"/>'), "second shape lost: " + srcdoc);
+  assert.ok(/<rect x="1"\s*\/>/.test(srcdoc), "rect lost its self-closing slash: " + srcdoc);
+});
+
+// #130 repair 4: an abrupt comment ("<!-->" and "<!--->") is empty and ends at once.
+test("an abrupt empty comment does not drop the rest of the document", async () => {
+  const srcdoc = await srcdocFor("<!doctype html><html><body><!--><p>after</p><!---><p>later</p></body></html>");
+  assert.ok(srcdoc.includes("<p>after</p>"), "content after <!--> lost: " + srcdoc);
+  assert.ok(srcdoc.includes("<p>later</p>"), "content after <!---> lost: " + srcdoc);
+});
+
+// #130 repair 4: a "<" inside a CSS string must not drop the whole style block.
+test("a \"<\" inside a CSS string keeps the rest of the style block", async () => {
+  const srcdoc = await srcdocFor('<!doctype html><html><head><style>p{color:red} q::before{content:"<"}</style></head><body></body></html>');
+  assert.ok(srcdoc.includes("p{color:red}"), "style block lost: " + srcdoc);
+  // The "<" is written as a CSS hex escape, so the string still means "<" and no "<" reaches the markup.
+  assert.ok(/content:"\\3c ?"/.test(srcdoc), "string value not escaped: " + srcdoc);
+});
+
+// #130 repair 4: a "<" inside a style body must not start an element (an SVG context would parse it).
+test("markup inside a style element is not an element in the srcdoc", async () => {
+  const srcdoc = await srcdocFor("<!doctype html><html><head><style><img src=https://evil.example/ab.png></style></head><body></body></html>");
+  assert.ok(!/<img/i.test(srcdoc), "an img element survived inside the style: " + srcdoc);
+});
+
+// #130 repair 4 (security): SVG and link attributes that name a URL, and SVG animation of a URL.
+const SVG_URL_FORMS = [
+  ["AE set attributeName=href on an image", '<svg><image><set attributeName="href" to="https://evil.example/ae.png"/></image></svg>'],
+  ["AF animate xlink:href values", '<svg><image><animate attributeName="xlink:href" values="https://evil.example/af.png"/></image></svg>'],
+  ["AG link preload imagesrcset", '<link rel="preload" as="image" imagesrcset="https://evil.example/ag.png 1x" href="data:image/png;base64,AA==">'],
+  ["AH SVG cursor url()", '<svg><rect cursor="url(https://evil.example/ah.cur)" width="1" height="1"/></svg>'],
+  ["AI SVG script href", '<svg><script href="https://evil.example/ai.js"/></svg>'],
+  ["AJ SVG feImage href", '<svg><filter><feImage href="https://evil.example/aj.png"/></filter></svg>'],
+  ["AK SVG filter attribute url()", '<svg><rect filter="url(https://evil.example/ak.svg#f)" width="1" height="1"/></svg>'],
+  ["AL animateMotion on an external path", '<svg><image><animateMotion attributeName="href" values="https://evil.example/al.png"/></image></svg>'],
+];
+
+for (const [label, html] of SVG_URL_FORMS) {
+  test("external target removed: " + label, async () => {
+    const srcdoc = await srcdocFor(html);
+    assert.ok(!/evil\.example/.test(srcdoc), label + " left a target in the srcdoc: " + srcdoc);
+  });
+}

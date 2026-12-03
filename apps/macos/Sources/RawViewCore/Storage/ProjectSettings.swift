@@ -244,8 +244,8 @@ public enum ProjectSettingsStore {
         }
         try validateYAMLText(settings.defaultView, field: "default_view")
         try validateYAMLText(settings.defaultPreset, field: "default_preset")
-        for field in settings.treeGrouping ?? [] {
-            try validateYAMLText(field, field: "tree_grouping")
+        for level in settings.treeGrouping ?? [] {
+            try validateTreeGroupingLevel(level)
         }
         for view in settings.explorerViews {
             try validateViewToken(view.grammarID, field: "explorer_views grammar_id")
@@ -274,6 +274,15 @@ public enum ProjectSettingsStore {
         var info = stat()
         if lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFLNK {
             throw ProjectSettingsError(reason: "\(relativePath) is a symlink; refusing to replace it.")
+        }
+        // A file this build cannot read is never replaced: a save over it would silently reset the
+        // settings the user did not change (for example one holding an escape this build rejects).
+        if FileManager.default.fileExists(atPath: url.path) {
+            do {
+                _ = try load(projectRoot: projectRoot)
+            } catch {
+                throw ProjectSettingsError(reason: "\(relativePath) exists but cannot be read (\(error.localizedDescription)); it was left unchanged. Fix or remove the file, then save again.")
+            }
         }
         do {
             try data.write(to: url, options: [.atomic])
@@ -440,6 +449,30 @@ public enum ProjectSettingsStore {
             ($0.value < 0x20 && $0 != "\t" && $0 != "\n") || $0.value == 0x7F
         }) else {
             throw ProjectSettingsError(reason: "\(field) must not contain control characters other than tab and newline.")
+        }
+        // A backslash or quote followed by a combining mark (or any other extender) is one Swift
+        // Character, so the Swift reader does not match the escape. Rust reads it, Swift does not:
+        // refuse it at save so the file stays readable by both.
+        let scalars = Array(value.unicodeScalars)
+        for index in scalars.indices.dropLast() where scalars[index] == "\\" || scalars[index] == "\"" {
+            let pair = String(String.UnicodeScalarView([scalars[index], scalars[index + 1]]))
+            guard pair.count == 2 else {
+                throw ProjectSettingsError(reason: "\(field) must not put a combining mark right after a backslash or quote.")
+            }
+        }
+    }
+
+    /// A tree_grouping level as the Rust loader reads it (core/src/config.rs tree_grouping_tokens):
+    /// tokens are split on "+", trimmed, and none may be empty. ": " is refused, as for explorer ids.
+    static func validateTreeGroupingLevel(_ level: String) throws {
+        try validateYAMLText(level, field: "tree_grouping")
+        guard !level.contains(": ") else {
+            throw ProjectSettingsError(reason: "tree_grouping level \"\(level)\" must not contain \": \".")
+        }
+        let tokens = level.split(separator: "+", omittingEmptySubsequences: false)
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard !tokens.contains(where: { $0.isEmpty }) else {
+            throw ProjectSettingsError(reason: "tree_grouping level \"\(level)\" has an empty token; join grammar tokens with '+' and name each one.")
         }
     }
 

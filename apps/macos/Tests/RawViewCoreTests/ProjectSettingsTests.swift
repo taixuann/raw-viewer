@@ -620,3 +620,75 @@ explorer_views:
                 "\(comment): a refused save must write nothing")
     }
 }
+
+// #130 repair 4: a tree_grouping level follows the Rust token rule (core/src/config.rs
+// tree_grouping_tokens): split on "+", trim each token, refuse an empty token. ": " is refused
+// as it is for explorer ids. A refused save writes nothing.
+@Test(.globalConfigIsolated) func saveRefusesTreeGroupingLevelsThatRustCannotReadBack() throws {
+    for level in ["x: y", "", "a+", "+b", "a++b", " + "] {
+        let root = try makeSettingsProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = ProjectSettings(
+            dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single",
+            developerMode: false, explorerViews: [], treeGrouping: [level])
+        #expect(throws: ProjectSettingsError.self, "tree_grouping \(level): save must refuse") {
+            try ProjectSettingsStore.save(settings, projectRoot: root)
+        }
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(".raw-viewer/config.yaml").path),
+                "tree_grouping \(level): a refused save must write nothing")
+    }
+    // Valid levels still save and load back, including tokens joined by "+" with spaces.
+    let root = try makeSettingsProject()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let valid = ProjectSettings(
+        dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single",
+        developerMode: false, explorerViews: [], treeGrouping: ["a + b", "c"])
+    try ProjectSettingsStore.save(valid, projectRoot: root)
+    #expect(try ProjectSettingsStore.load(projectRoot: root)?.treeGrouping == ["a + b", "c"])
+}
+
+// #130 repair 4: a file this build cannot read (for example one written by the 5e3886f escape
+// \x01) is not replaced by a save. The save throws and the file stays byte for byte.
+@Test(.globalConfigIsolated) func saveNeverOverwritesAnUnreadableSettingsFile() throws {
+    let unreadable = [
+        "schema_version: 1\ndata_root: \"data/raw\"\ndefault_view: \"a\\x01b\"\n",
+        "schema_version: 1\ndata_root: \"data/raw\"\nexplorer_views:\n  - \"a: b\"\n",
+    ]
+    for text in unreadable {
+        let root = try makeSettingsProject([".raw-viewer/config.yaml": text])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent(".raw-viewer/config.yaml")
+        let before = try Data(contentsOf: url)
+        let replacement = ProjectSettings(
+            dataRoot: "data/raw", defaultView: "tree", defaultPreset: "nature-single",
+            developerMode: false, explorerViews: [])
+        #expect(throws: (any Error).self, "unreadable file: load must throw") {
+            _ = try ProjectSettingsStore.load(projectRoot: root)
+        }
+        #expect(throws: ProjectSettingsError.self, "unreadable file: save must throw") {
+            try ProjectSettingsStore.save(replacement, projectRoot: root)
+        }
+        #expect(try Data(contentsOf: url) == before, "unreadable file: must be left untouched")
+    }
+}
+
+// #130 repair 4: a backslash or quote followed by a combining mark is one Swift Character, so
+// the Swift reader does not match it as an escape and cannot load it (Rust can). Save refuses
+// it. A combining mark that follows an ordinary letter is still saved and loads back.
+@Test(.globalConfigIsolated) func saveRefusesBackslashOrQuoteJoinedToCombiningMark() throws {
+    for value in ["a\\\u{0301}b", "a\"\u{0301}b"] {
+        let root = try makeSettingsProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = ProjectSettings(
+            dataRoot: "data/raw", defaultView: value, defaultPreset: "nature-single", developerMode: false, explorerViews: [])
+        #expect(throws: ProjectSettingsError.self, "default_view with a combining mark after \\ or \": save must refuse") {
+            try ProjectSettingsStore.save(settings, projectRoot: root)
+        }
+    }
+    let root = try makeSettingsProject()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let plain = ProjectSettings(
+        dataRoot: "data/raw", defaultView: "e\u{0301}", defaultPreset: "nature-single", developerMode: false, explorerViews: [])
+    try ProjectSettingsStore.save(plain, projectRoot: root)
+    #expect(try ProjectSettingsStore.load(projectRoot: root)?.defaultView == "e\u{0301}")
+}

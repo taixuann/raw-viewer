@@ -321,13 +321,14 @@
       if (ch === "/" && css.charAt(i + 1) === "*") {
         var close = css.indexOf("*/", i + 2);
         var commentEnd = close === -1 ? n : close + 2;
-        out += css.slice(i, commentEnd);
+        out += css.slice(i, commentEnd).replace(/</g, "");
         i = commentEnd;
       } else if (ch === "\"" || ch === "'") {
         var stringEnd = cssStringEnd(css, i);
         var literal = css.slice(i, stringEnd);
         var inUrlFunction = stack.some(function (name) { return CSS_URL_FUNCTIONS[name] === true; });
-        out += inUrlFunction && !isDataCss(cssStringValue(literal)) ? "\"\"" : literal;
+        // "<" inside a string becomes a CSS hex escape: the string keeps its meaning and no "<" reaches the markup.
+        out += inUrlFunction && !isDataCss(cssStringValue(literal)) ? "\"\"" : literal.replace(/</g, "\\3c ");
         i = stringEnd;
       } else if (ch === "@") {
         var atEnd = cssIdentEnd(css, i + 1);
@@ -365,7 +366,8 @@
             target = decodeCssEscapes(css.slice(unquotedStart, k).trim());
           }
           var urlStop = Math.min(n, k + 1);
-          out += isDataCss(target) ? css.slice(i, urlStop) : "url()";
+          // A data: target, or a fragment of this document (no request is made), is kept as written.
+          out += isDataCss(target) || target.trim().charAt(0) === "#" ? css.slice(i, urlStop) : "url()";
           i = urlStop;
         } else {
           stack.push(name);
@@ -380,6 +382,9 @@
         stack.pop();
         out += ch;
         i++;
+      } else if (ch === "<") {
+        // Not valid CSS outside a string or comment. In an SVG context it could open markup, so it is removed.
+        i++;
       } else {
         out += ch;
         i++;
@@ -388,13 +393,9 @@
     return out;
   }
 
-  // Style text that is inlined into a document. A "<" inside a style element can open markup
-  // in an SVG context, so such text is dropped whole.
+  // Style text that is inlined into a document. sanitizeCss removes or escapes every "<", so
+  // the rest of the block is kept.
   function sanitizeStyleText(text) {
-    if (text.indexOf("<") !== -1) {
-      console.warn("custom view style dropped (it contains a \"<\" character)");
-      return "";
-    }
     return sanitizeCss(text);
   }
 
@@ -436,6 +437,22 @@
     formaction: true, codebase: true, archive: true, manifest: true, ping: true,
   };
 
+  // Presentation attributes whose value may hold a url(); they are judged as CSS.
+  var CSS_VALUE_ATTRS = {
+    cursor: true, filter: true, mask: true, "clip-path": true, fill: true, stroke: true,
+    "marker-start": true, "marker-mid": true, "marker-end": true, "list-style-image": true,
+  };
+
+  // SVG animation elements. Their attributeName names the attribute they set, and their values
+  // are judged as CSS. An animation of a URL-bearing attribute is removed outright.
+  var ANIMATION_ELEMENTS = { set: true, animate: true, animatemotion: true, animatetransform: true, animatecolor: true };
+  var ANIMATED_VALUE_ATTRS = { values: true, to: true, from: true, by: true };
+  var URL_ATTRIBUTE_NAMES = {
+    href: true, "xlink:href": true, src: true, srcset: true, imagesrcset: true, data: true,
+    srcdoc: true, poster: true, background: true, lowsrc: true, dynsrc: true, action: true,
+    formaction: true, codebase: true, archive: true, manifest: true, ping: true,
+  };
+
   // One attribute of an opening tag: its text to keep, or null to remove it.
   function attrRule(tag, a) {
     var value = a.value;
@@ -444,11 +461,16 @@
       var css = sanitizeCss(value);
       return css === value ? a.raw : attrOut(a.rawName, css);
     }
-    if (a.name === "srcset") {
+    if (a.name === "srcset" || a.name === "imagesrcset") {
       var kept = srcsetCandidates(value)
         .filter(function (c) { return isDataUrl(c.url); })
         .map(function (c) { return c.url + (c.descriptors ? " " + c.descriptors : ""); });
       return kept.length === 0 ? null : attrOut(a.rawName, kept.join(", "));
+    }
+    // Presentation attributes and animation values can carry a url(): they are judged as CSS.
+    if (CSS_VALUE_ATTRS[a.name] === true || (ANIMATION_ELEMENTS[tag.name] === true && ANIMATED_VALUE_ATTRS[a.name] === true)) {
+      var cssValue = sanitizeCss(value);
+      return cssValue === value ? a.raw : attrOut(a.rawName, cssValue);
     }
     if (a.name === "href" || a.name === "xlink:href") {
       if (tag.name === "a" || tag.name === "area") return a.raw;
@@ -479,8 +501,12 @@
     return parts;
   }
 
+  // The opening tag with the given attribute parts. A tag whose attributes all survive unchanged
+  // is returned as written; otherwise it is rebuilt with its self-closing syntax kept.
   function buildOpen(tag, parts) {
-    return "<" + tag.tagName + parts.map(function (p) { return " " + p; }).join("") + ">";
+    var unchanged = parts.length === tag.attrs.length && parts.every(function (p, k) { return p === tag.attrs[k].raw; });
+    if (unchanged) return tag.raw;
+    return "<" + tag.tagName + parts.map(function (p) { return " " + p; }).join("") + (tag.selfClosing ? "/>" : ">");
   }
 
   async function readViewRef(baseDir, viewId, ref, kind) {
@@ -526,8 +552,17 @@
       out += html.slice(i, lt);
       i = lt;
       if (html.startsWith("<!--", i)) {
-        var commentEnd = html.indexOf("-->", i + 4);
-        i = commentEnd === -1 ? n : commentEnd + 3;
+        // "<!-->" and "<!--->" are complete, empty comments. Any other comment ends at "-->" or "--!>".
+        if (html.startsWith("<!-->", i)) {
+          i += 5;
+          continue;
+        }
+        if (html.startsWith("<!--->", i)) {
+          i += 6;
+          continue;
+        }
+        var closeComment = /--!?>/.exec(html.slice(i + 4));
+        i = closeComment === null ? n : i + 4 + closeComment.index + closeComment[0].length;
         continue;
       }
       TAG_START.lastIndex = i;
@@ -596,6 +631,8 @@
         closing: start[1] === "/",
         attrs: attrs,
         raw: html.slice(i, pos),
+        // SVG (foreign content) honours "/>"; it is kept so rebuilt tags keep their syntax.
+        selfClosing: /\/>$/.test(html.slice(i, pos)),
       };
       out += visit(tag);
       i = pos;
@@ -644,6 +681,12 @@
     function sanitizeOpenTag(tag) {
       var job = localJob(tag);
       if (tag.name === "base") return "";
+      // An animation that sets a URL-bearing attribute (href, src, ...) would bypass the rules
+      // above, so the element is removed.
+      var animated = attrOf(tag, "attributename");
+      if (ANIMATION_ELEMENTS[tag.name] === true && animated !== null && URL_ATTRIBUTE_NAMES[decodeEntities(animated).trim().toLowerCase()] === true) {
+        return "";
+      }
       var equiv = attrOf(tag, "http-equiv");
       if (tag.name === "meta" && equiv !== null && equiv.trim().toLowerCase() === "refresh") return "";
       if (tag.name === "script" && job !== null) {
