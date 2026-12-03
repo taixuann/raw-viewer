@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public enum CustomViewLayout: String, Codable, Sendable, Equatable {
@@ -58,6 +59,8 @@ public enum CustomViewError: Error, Equatable, LocalizedError {
     case missingEntry(String)
     case fileTooLarge(String)
     case ioError(String)
+    case metadataFileRefused(String)
+    case refusedName(String)
 
     public var errorDescription: String? {
         switch self {
@@ -69,6 +72,8 @@ public enum CustomViewError: Error, Equatable, LocalizedError {
         case .missingEntry(let path): return "Custom view entry file missing: \(path)"
         case .fileTooLarge(let path): return "Custom view file exceeds size limit: \(path)"
         case .ioError(let msg): return msg
+        case .metadataFileRefused(let path): return "OS metadata file is not served: \(path)"
+        case .refusedName(let path): return "File name is not served: \(path)"
         }
     }
 }
@@ -140,8 +145,50 @@ public enum CustomViewDiscovery {
             if comp.isEmpty || comp == "." || comp == ".." {
                 throw CustomViewError.pathEscape(relPath)
             }
+            // Metadata is checked on the name Windows would resolve the segment to, too.
+            if CustomViewTrustStore.isOSMetadataName(comp) || CustomViewTrustStore.isOSMetadataName(windowsBaseName(comp)) {
+                throw CustomViewError.metadataFileRefused(relPath)
+            }
+            if isRefusedWindowsName(comp) {
+                throw CustomViewError.refusedName(relPath)
+            }
         }
         return components
+    }
+
+    /// The name Windows resolves a segment to: an NTFS stream suffix (`:...`) and trailing dots
+    /// and spaces are dropped. `Thumbs.db::$DATA` and `Thumbs.db.` both resolve to `Thumbs.db`.
+    static func windowsBaseName(_ segment: String) -> String {
+        var name = String(segment.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+        while name.hasSuffix(".") || name.hasSuffix(" ") {
+            name.removeLast()
+        }
+        return name
+    }
+
+    private static let reservedWindowsNames: Set<String> = {
+        var names: Set<String> = ["CON", "PRN", "AUX", "NUL"]
+        for n in 1...9 {
+            names.insert("COM\(n)")
+            names.insert("LPT\(n)")
+        }
+        return names
+    }()
+
+    /// Segments Windows refuses or aliases, refused on every platform so the apps agree: a `:`
+    /// (NTFS streams), a trailing dot or space, a reserved device name with or without an
+    /// extension, and an 8.3 short name (`~` followed by a digit, such as `_APP~1.JS`).
+    static func isRefusedWindowsName(_ segment: String) -> Bool {
+        if segment.contains(":") || segment.hasSuffix(".") || segment.hasSuffix(" ") {
+            return true
+        }
+        let stem = String(segment.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+        if reservedWindowsNames.contains(stem.uppercased()) {
+            return true
+        }
+        return zip(segment, segment.dropFirst()).contains { first, second in
+            first == "~" && ("0"..."9").contains(second)
+        }
     }
 
     /// Discovers valid custom views under `<projectRoot>/.raw-viewer/views/<id>/`.
@@ -462,5 +509,292 @@ public enum CustomViewBridgeHelper {
         case .boolean(let b): return b
         case .null: return NSNull()
         }
+    }
+}
+
+/// Per-user trust for a project's custom views. The record lives in the app's
+/// global config directory, never in the project folder, so a project cannot
+/// trust itself.
+public enum CustomViewTrustStore {
+    public static let fileName = "custom-view-trust.json"
+
+    /// Content-Security-Policy for custom view documents. View code gets no
+    /// network: no fetch, XHR, WebSocket, or external image, style, font,
+    /// media, frame, or worker loads. Only the view's own `rawview-view:` origin
+    /// may load local files. Policies intersect, so view code cannot loosen this.
+    public static let viewContentSecurityPolicy = [
+        "default-src 'none'",
+        "script-src 'self' 'unsafe-inline' rawview-view:",
+        "style-src 'self' 'unsafe-inline' rawview-view:",
+        "img-src 'self' data: blob: rawview-view:",
+        "font-src 'self' data: rawview-view:",
+        "media-src 'self' data: blob: rawview-view:",
+        "connect-src 'none'",
+        "frame-src 'none'",
+        "worker-src 'none'",
+        "form-action 'none'",
+        "base-uri 'none'",
+    ].joined(separator: "; ")
+
+    /// `<globalConfigDir>/custom-view-trust.json`
+    public static func trustFileURL(globalConfigDir: URL? = nil) -> URL {
+        let dir = globalConfigDir ?? GlobalPathResolver.resolveGlobalConfigDirectory()
+        return dir.appendingPathComponent(fileName)
+    }
+
+    /// Canonical key for a project root: standardized path with symlinks resolved.
+    public static func key(projectRoot: URL) -> String {
+        projectRoot.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    /// Digests computed so far in this process. Tests use it to check that a view load
+    /// hashes the views once, not once per request.
+    public static var digestComputationCount: Int { digestCounter.count }
+
+    private static let digestCounter = DigestCounter()
+
+    /// OS metadata that is never part of a view and is never served: `.DS_Store`,
+    /// `Thumbs.db`, `desktop.ini`, and AppleDouble `._*` files. Matched exactly, ignoring case.
+    /// Every other file, hidden or not, is part of the digest and can be served.
+    public static func isOSMetadataName(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower == ".ds_store" || lower == "thumbs.db" || lower == "desktop.ini" || name.hasPrefix("._")
+    }
+
+    /// Trust state of a project's custom views. `changed` means the project was
+    /// trusted, but its view files differ from what was trusted.
+    public enum TrustState: Equatable, Sendable {
+        case trusted
+        case untrusted
+        case changed
+    }
+
+    /// One trusted project: its canonical key and the digest of its view files at trust time.
+    struct TrustRecord: Codable, Equatable {
+        let path: String
+        let digest: String
+    }
+
+    /// On-disk record. Version 2 stores the digest. Older records (path-only) are
+    /// not read, so existing trust is reset once.
+    private struct TrustFile: Codable {
+        let version: Int
+        let trusted: [TrustRecord]
+    }
+
+    static let recordVersion = 2
+
+    /// The views folder as it is now: the digest over all entries, and the SHA-256 of
+    /// each regular file keyed by its path under `.raw-viewer/views/`.
+    struct ViewSnapshot {
+        let digest: String
+        let fileDigests: [String: String]
+    }
+
+    /// SHA-256 over every entry under `.raw-viewer/views/`, one sorted line each:
+    /// `F <path>\t<sha256>` for a file, `L <path>\t<target>` for a symlink, and
+    /// `X <path>` for anything else. Any change to a view file changes the digest.
+    /// OS metadata names are skipped (see `isOSMetadataName`).
+    static func snapshot(projectRoot: URL) throws -> ViewSnapshot {
+        digestCounter.increment()
+        let base = projectRoot
+            .appendingPathComponent(".raw-viewer", isDirectory: true)
+            .appendingPathComponent("views", isDirectory: true)
+        let fm = FileManager.default
+        var lines: [String] = []
+        var fileDigests: [String: String] = [:]
+        if let attrs = try? fm.attributesOfItem(atPath: base.path) {
+            switch attrs[.type] as? FileAttributeType {
+            case .typeSymbolicLink?:
+                let target = (try? fm.destinationOfSymbolicLink(atPath: base.path)) ?? ""
+                lines.append("L .\t\(target)")
+            case .typeDirectory?:
+                try collectViewEntries(base: base, dir: base, into: &lines, fileDigests: &fileDigests)
+            default:
+                lines.append("X .")
+            }
+        }
+        lines.sort()
+        var hasher = SHA256()
+        for line in lines {
+            hasher.update(data: Data((line + "\n").utf8))
+        }
+        let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return ViewSnapshot(digest: digest, fileDigests: fileDigests)
+    }
+
+    public static func viewDigest(projectRoot: URL) throws -> String {
+        try snapshot(projectRoot: projectRoot).digest
+    }
+
+    static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func collectViewEntries(
+        base: URL, dir: URL, into lines: inout [String], fileDigests: inout [String: String]
+    ) throws {
+        let fm = FileManager.default
+        for name in try fm.contentsOfDirectory(atPath: dir.path).sorted() where !isOSMetadataName(name) {
+            let path = dir.appendingPathComponent(name).path
+            let rel = String(path.dropFirst(base.path.count + 1))
+            let attrs = try fm.attributesOfItem(atPath: path)
+            switch attrs[.type] as? FileAttributeType {
+            case .typeSymbolicLink?:
+                let target = (try? fm.destinationOfSymbolicLink(atPath: path)) ?? ""
+                lines.append("L \(rel)\t\(target)")
+            case .typeDirectory?:
+                try collectViewEntries(
+                    base: base, dir: URL(fileURLWithPath: path, isDirectory: true),
+                    into: &lines, fileDigests: &fileDigests)
+            case .typeRegular?:
+                let data = try Data(contentsOf: URL(fileURLWithPath: path))
+                let digest = sha256Hex(data)
+                lines.append("F \(rel)\t\(digest)")
+                fileDigests[rel] = digest
+            default:
+                lines.append("X \(rel)")
+            }
+        }
+    }
+
+    /// Trusted only when the project has a record and its view files still match that record.
+    public static func status(projectRoot: URL, globalConfigDir: URL? = nil) -> TrustState {
+        state(projectRoot: projectRoot, globalConfigDir: globalConfigDir, snapshot: try? snapshot(projectRoot: projectRoot))
+    }
+
+    static func state(projectRoot: URL, globalConfigDir: URL?, snapshot: ViewSnapshot?) -> TrustState {
+        let k = key(projectRoot: projectRoot)
+        guard let record = loadRecords(globalConfigDir: globalConfigDir).first(where: { $0.path == k }) else {
+            return .untrusted
+        }
+        guard let digest = snapshot?.digest, digest == record.digest else {
+            return .changed
+        }
+        return .trusted
+    }
+
+    public static func isTrusted(projectRoot: URL, globalConfigDir: URL? = nil) -> Bool {
+        status(projectRoot: projectRoot, globalConfigDir: globalConfigDir) == .trusted
+    }
+
+    /// Records trust for the project's current view files. Replaces any earlier record for it.
+    public static func trust(projectRoot: URL, globalConfigDir: URL? = nil) throws {
+        let k = key(projectRoot: projectRoot)
+        let digest = try viewDigest(projectRoot: projectRoot)
+        var records = loadRecords(globalConfigDir: globalConfigDir).filter { $0.path != k }
+        records.append(TrustRecord(path: k, digest: digest))
+        let fileURL = trustFileURL(globalConfigDir: globalConfigDir)
+        try FileManager.default.createDirectory(
+            at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(TrustFile(version: recordVersion, trusted: records.sorted { $0.path < $1.path }))
+        try data.write(to: fileURL, options: .atomic)
+    }
+
+    /// Unreadable, malformed, or older-version records count as no trust.
+    static func loadRecords(globalConfigDir: URL?) -> [TrustRecord] {
+        let fileURL = trustFileURL(globalConfigDir: globalConfigDir)
+        guard let data = try? Data(contentsOf: fileURL),
+              let file = try? JSONDecoder().decode(TrustFile.self, from: data),
+              file.version == recordVersion else {
+            return []
+        }
+        return file.trusted
+    }
+}
+
+/// Trust for one load of a custom view. The views are hashed once, when the view loads
+/// or is switched to, and each file's digest is kept. Each asset request reads one file,
+/// hashes those same bytes and compares them with the load-time digest. A mismatch, or a
+/// file that was not there at load, refuses the request and marks the view `changed`.
+public final class CustomViewLoadTrust: @unchecked Sendable {
+    private let lock = NSLock()
+    private var currentState: CustomViewTrustStore.TrustState
+    /// Load-time digests, keyed by path under `.raw-viewer/views/`.
+    private let fileDigests: [String: String]
+
+    public init(projectRoot: URL, globalConfigDir: URL? = nil) {
+        let snap = try? CustomViewTrustStore.snapshot(projectRoot: projectRoot)
+        fileDigests = snap?.fileDigests ?? [:]
+        currentState = CustomViewTrustStore.state(
+            projectRoot: projectRoot, globalConfigDir: globalConfigDir, snapshot: snap)
+    }
+
+    public var state: CustomViewTrustStore.TrustState {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentState
+    }
+
+    /// The bytes of one asset of this view, if the load is still trusted and the file is
+    /// unchanged since load. Only the requested file is read and hashed.
+    public func serve(relativePath: String, viewDirectory: URL) throws -> Data {
+        guard state == .trusted else {
+            throw CustomViewError.ioError("Custom views are not trusted for this project.")
+        }
+        // A path that does not exist fails this request only; the view's trust is not touched.
+        let data = try CustomViewDiscovery.loadAsset(viewDirectory: viewDirectory, relativePath: relativePath)
+        let viewName = viewDirectory.lastPathComponent
+        let key = viewName + "/" + relativePath
+        let expected: String
+        if let exact = fileDigests[key] {
+            expected = exact
+        } else {
+            // Not byte-equal to a loaded path. It is that loaded file only when exactly one loaded
+            // path matches ignoring case and both names open the same file (device and inode).
+            // Any other file that opens is a new file, and a new file marks the view changed.
+            let lowered = key.lowercased()
+            let matches = fileDigests.keys.filter { $0.lowercased() == lowered }
+            let loadedRelative = matches.count == 1 ? String(matches[0].dropFirst(viewName.count + 1)) : nil
+            guard let loadedRelative,
+                  let digest = fileDigests[viewName + "/" + loadedRelative],
+                  Self.isSameFile(
+                      viewDirectory.appendingPathComponent(relativePath).path,
+                      viewDirectory.appendingPathComponent(loadedRelative).path)
+            else {
+                markChanged()
+                throw CustomViewError.ioError("This custom view changed since it was loaded. Select it again.")
+            }
+            expected = digest
+        }
+        guard expected == CustomViewTrustStore.sha256Hex(data) else {
+            markChanged()
+            throw CustomViewError.ioError("This custom view changed since it was loaded. Select it again.")
+        }
+        return data
+    }
+
+    /// True when both paths name the same file (same device and inode).
+    private static func isSameFile(_ a: String, _ b: String) -> Bool {
+        var infoA = stat()
+        var infoB = stat()
+        guard stat(a, &infoA) == 0, stat(b, &infoB) == 0 else { return false }
+        return infoA.st_dev == infoB.st_dev && infoA.st_ino == infoB.st_ino
+    }
+
+    private func markChanged() {
+        lock.lock()
+        currentState = .changed
+        lock.unlock()
+    }
+}
+
+/// Lock-protected counter, so Swift 6 concurrency checking accepts a shared instance.
+final class DigestCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    func increment() {
+        lock.lock()
+        value += 1
+        lock.unlock()
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
     }
 }

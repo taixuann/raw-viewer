@@ -123,8 +123,23 @@
     }
   }
 
+  // The custom view the bridge is bound to, set when its HTML is handed to the frame.
+  var boundViewId = null;
+
   bridge.configure({
     onPlotRequest: updatePlotForPaths,
+    onViewLost: function () {
+      var lostViewId = boundViewId;
+      boundViewId = null;
+      // A view that is still loading when the old one unloads is not lost: the user has
+      // already picked another view, and the selection must stay on it.
+      if (lostViewId && lostViewId !== "__builtin__" && viewSwitcher.value === lostViewId) {
+        // Clear the dropdown: picking the same view again is then a new value, so change fires.
+        viewSwitcher.value = "";
+        plotMeta.textContent =
+          "This view reloaded or navigated away. Select it again to reconnect.";
+      }
+    },
   });
 
   window.rawview.onSelectionChanged(function (paths) {
@@ -152,9 +167,64 @@
     });
   }
 
+  // A project's custom views run only after the user trusts that project.
+  // Trust lives in the app's own localStorage, never in the project folder.
+  var trustStore = window.RawViewBridge.createTrustStore(window.localStorage);
+  var trustBanner = null;
+  var trustBannerText = null;
+
+  // The view digest is read from the project's view files, so a change to them
+  // after trust is caught.
+  async function readProjectDigest(root) {
+    var listing = await invoke("list_custom_views", { root: root });
+    return Array.isArray(listing) && listing.length > 0
+      ? String(listing[0].project_digest || "")
+      : "";
+  }
+
+  function trustBannerMessage(state) {
+    return state === "changed"
+      ? "This project's custom views changed since you trusted it. Review them, then trust the project again to run them. "
+      : "This project's custom views are off. View code can run and send data over the network, so trust the project to run them. ";
+  }
+
+  function showTrustBanner(show, state) {
+    if (trustBannerText) {
+      trustBannerText.textContent = trustBannerMessage(state);
+    }
+    if (!trustBanner) {
+      trustBanner = document.createElement("div");
+      trustBanner.id = "custom-view-trust";
+      trustBanner.style.padding = "8px 12px";
+      trustBanner.style.borderBottom = "1px solid rgba(128, 128, 128, 0.25)";
+      var message = document.createElement("span");
+      trustBannerText = message;
+      message.textContent = trustBannerMessage(state);
+      var trustBtn = document.createElement("button");
+      trustBtn.id = "trust-project-btn";
+      trustBtn.textContent = "Trust project";
+      trustBtn.addEventListener("click", function () {
+        trustStore.trust(appState.projectRoot, appState.projectDigest);
+        showTrustBanner(false);
+        if (appState.customViews.length > 0) {
+          viewSwitcher.value = appState.customViews[0].id;
+          switchView(appState.customViews[0].id).catch(function (err) {
+            plotMeta.textContent =
+              "Switch view failed: " + (err && err.message ? err.message : String(err));
+          });
+        }
+      });
+      trustBanner.appendChild(message);
+      trustBanner.appendChild(trustBtn);
+      customViewFrame.parentNode.insertBefore(trustBanner, customViewFrame);
+    }
+    trustBanner.style.display = show ? "block" : "none";
+  }
+
   async function switchView(viewId) {
     appState.activeViewId = viewId;
     if (viewId === "__builtin__") {
+      boundViewId = null;
       customViewFrame.style.display = "none";
       customViewFrame.removeAttribute("srcdoc");
       inventoryListEl.style.display = "block";
@@ -169,6 +239,17 @@
       return v.id === viewId;
     });
     if (!view) return;
+
+    // Re-read the digest on every switch, so a view file changed while the app
+    // is open is caught before its code is loaded.
+    appState.projectDigest = await readProjectDigest(appState.projectRoot);
+    var trustState = trustStore.status(appState.projectRoot, appState.projectDigest);
+    if (trustState !== "trusted") {
+      showTrustBanner(true, trustState);
+      viewSwitcher.value = "__builtin__";
+      await switchView("__builtin__");
+      return;
+    }
 
     inventoryListEl.style.display = "none";
     customViewFrame.style.display = "block";
@@ -188,10 +269,8 @@
       viewId: view.id,
       relPath: view.entry || "index.html",
     });
-    customViewFrame.srcdoc = window.RawViewBridge.injectBridgeIntoHtml(html);
-    customViewFrame.onload = function () {
-      bridge.registerIframe(customViewFrame);
-    };
+    boundViewId = view.id;
+    bridge.loadViewFrame(customViewFrame, html);
   }
 
   async function openProject(root) {
@@ -229,7 +308,14 @@
     });
     viewSwitcher.disabled = false;
 
-    if (appState.customViews.length > 0) {
+    var hasCustomViews = appState.customViews.length > 0;
+    appState.projectDigest = hasCustomViews
+      ? String(appState.customViews[0].project_digest || "")
+      : "";
+    var trustState = trustStore.status(appState.projectRoot, appState.projectDigest);
+    var trusted = trustState === "trusted";
+    showTrustBanner(hasCustomViews && !trusted, trustState);
+    if (hasCustomViews && trusted) {
       viewSwitcher.value = appState.customViews[0].id;
       await switchView(appState.customViews[0].id);
     } else {

@@ -66,13 +66,31 @@
         : [],
     };
     var listeners = new Set();
-    var iframeTargets = new Set();
+    // The one view document the bridge serves: its frame element, the token
+    // that its markup was loaded with, and a load listener. Null when no view
+    // is loaded or the frame has navigated away from the view.
+    var viewFrame = null;
+    var detachLoadListener = null;
     var onSelectionUpdate =
       typeof opts.onSelectionUpdate === "function"
         ? opts.onSelectionUpdate
         : null;
     var onPlotRequest =
       typeof opts.onPlotRequest === "function" ? opts.onPlotRequest : null;
+    var onViewLost =
+      typeof opts.onViewLost === "function" ? opts.onViewLost : null;
+
+    // The bridge stopped serving the view (it reloaded or navigated away). The
+    // host can tell the user to select the view again to reconnect.
+    function notifyViewLost() {
+      if (onViewLost) {
+        try {
+          onViewLost();
+        } catch (_err) {
+          // A failing host callback must not affect the bridge.
+        }
+      }
+    }
 
     function notifyListeners(paths) {
       var snapshot = paths.slice();
@@ -83,9 +101,9 @@
           // Isolate listener errors from other subscribers.
         }
       });
-      iframeTargets.forEach(function (win) {
+      if (viewFrame && viewFrame.element.contentWindow) {
         try {
-          win.postMessage(
+          viewFrame.element.contentWindow.postMessage(
             {
               channel: BRIDGE_CHANNEL,
               type: "selectionChanged",
@@ -96,7 +114,7 @@
         } catch (_err) {
           // Ignore detached iframe windows.
         }
-      });
+      }
     }
 
     function setContext(patch) {
@@ -227,21 +245,75 @@
       onSelectionChanged: onSelectionChanged,
     });
 
-    function registerIframe(iframeEl) {
-      if (iframeEl && iframeEl.contentWindow) {
-        iframeTargets.add(iframeEl.contentWindow);
+    // Loads the view markup into the frame and binds the bridge to that load.
+    // The token is new for every load and sits only in this view's markup, so
+    // a page the view navigates to cannot talk to the bridge. The binding is
+    // made before srcdoc is set, so calls the view makes while it is still
+    // parsing are answered.
+    function loadViewFrame(iframeEl, html) {
+      if (!iframeEl) {
+        throw new Error("A view frame is required");
       }
+      var token = createToken();
+      if (detachLoadListener) {
+        detachLoadListener();
+        detachLoadListener = null;
+      }
+      var frame = { element: iframeEl, token: token, loaded: false, onLoad: null };
+      frame.onLoad = function () {
+        if (!frame.loaded) {
+          // The view's own document finished loading.
+          frame.loaded = true;
+          return;
+        }
+        // Backstop: a later load means the frame navigated. The primary drop is the
+        // view's own unload message, which comes at the first navigation.
+        if (viewFrame === frame) {
+          viewFrame = null;
+          notifyViewLost();
+        }
+      };
+      if (typeof iframeEl.addEventListener === "function") {
+        iframeEl.addEventListener("load", frame.onLoad);
+        detachLoadListener = function () {
+          iframeEl.removeEventListener("load", frame.onLoad);
+        };
+      }
+      viewFrame = frame;
+      iframeEl.srcdoc = injectBridgeIntoHtml(html, token);
+    }
+
+    // A request counts only if it comes from the window of the loaded view
+    // frame and carries that load's token. Other windows, and pages the view
+    // navigated to, have no token and are ignored.
+    function isFromViewFrame(event, msg) {
+      if (!viewFrame || !event.source) {
+        return false;
+      }
+      if (event.source !== viewFrame.element.contentWindow) {
+        return false;
+      }
+      return typeof msg.token === "string" && msg.token === viewFrame.token;
     }
 
     function attachMessageBridge(targetWindow) {
       var win = targetWindow || global;
       win.addEventListener("message", async function (event) {
         var msg = event && event.data;
+        if (msg && msg.channel === BRIDGE_CHANNEL && msg.type === "unload") {
+          // The view document is being left, so this is the first navigation. Its
+          // token stops working now, before any page the view navigated to can use it.
+          if (isFromViewFrame(event, msg)) {
+            viewFrame = null;
+            notifyViewLost();
+          }
+          return;
+        }
         if (!msg || msg.channel !== BRIDGE_CHANNEL || msg.type !== "request") {
           return;
         }
-        if (event.source) {
-          iframeTargets.add(event.source);
+        if (!isFromViewFrame(event, msg)) {
+          return;
         }
         var id = msg.id;
         var method = msg.method;
@@ -298,29 +370,49 @@
       if (typeof nextOpts.onPlotRequest === "function") {
         onPlotRequest = nextOpts.onPlotRequest;
       }
+      if (typeof nextOpts.onViewLost === "function") {
+        onViewLost = nextOpts.onViewLost;
+      }
     }
 
     return {
       api: api,
       configure: configure,
       setContext: setContext,
-      registerIframe: registerIframe,
+      loadViewFrame: loadViewFrame,
       attachMessageBridge: attachMessageBridge,
     };
   }
 
-  function createIframeBootstrapScript() {
+  function createToken() {
+    var c = global.crypto;
+    if (!c || typeof c.getRandomValues !== "function") {
+      throw new Error("A secure random source is required for the view bridge");
+    }
+    var bytes = new Uint8Array(16);
+    c.getRandomValues(bytes);
+    return Array.prototype.map
+      .call(bytes, function (b) {
+        return ("0" + b.toString(16)).slice(-2);
+      })
+      .join("");
+  }
+
+  function createIframeBootstrapScript(token) {
     return (
       "<script>(function(){" +
       "if(window.rawview)return;" +
       "var CH=" +
       JSON.stringify(BRIDGE_CHANNEL) +
       ";" +
+      "var TK=" +
+      JSON.stringify(token) +
+      ";" +
       "var nextId=1,pending=new Map(),listeners=new Set();" +
       "function call(method,params){" +
       "return new Promise(function(resolve,reject){" +
       "var id=nextId++;pending.set(id,{resolve:resolve,reject:reject});" +
-      "try{window.parent.postMessage({channel:CH,type:'request',id:id,method:method,params:params||{}},'*');}" +
+      "try{window.parent.postMessage({channel:CH,type:'request',id:id,method:method,params:params||{},token:TK},'*');}" +
       "catch(e){pending.delete(id);reject(e);}" +
       "});}" +
       "window.addEventListener('message',function(ev){" +
@@ -332,6 +424,7 @@
       "var arr=Array.isArray(d.paths)?d.paths:[];" +
       "listeners.forEach(function(cb){try{cb(arr);}catch(_e){}});" +
       "}});" +
+      "window.addEventListener('pagehide',function(){try{window.parent.postMessage({channel:CH,type:'unload',token:TK},'*');}catch(_e){}});" +
       "window.rawview=Object.freeze({" +
       "files:function(){return call('files',{});}," +
       "readTrace:function(path){return call('readTrace',{path:path});}," +
@@ -344,20 +437,109 @@
     );
   }
 
-  function injectBridgeIntoHtml(html) {
-    var scriptTag = createIframeBootstrapScript();
+  // View code gets no network at all: no fetch, XHR, WebSocket, or external
+  // image, style, font, frame, or worker loads. Inline script stays allowed so
+  // the view can run, and the bridge talks to the parent with postMessage only.
+  // Meta CSP policies only intersect, so view code cannot loosen this tag.
+  var VIEW_FRAME_CSP =
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
+    "img-src data: blob:; font-src data:; media-src data: blob:; " +
+    "connect-src 'none'; frame-src 'none'; worker-src 'none'; " +
+    "form-action 'none'; base-uri 'none'";
+
+  function createViewFrameCspTag() {
+    return (
+      '<meta http-equiv="Content-Security-Policy" content="' +
+      VIEW_FRAME_CSP +
+      '">'
+    );
+  }
+
+  // Per-user trust for custom-view projects. A record holds the project root
+  // and the digest of its view files. If any view file changes, the status is
+  // "changed" and the project must be trusted again. The caller passes the
+  // storage (localStorage in the app), so the record never lives in the
+  // project folder. Records written before the digest existed use another key
+  // and are ignored, so existing trust is reset once.
+  function canonicalizeRoot(root) {
+    var s = String(root == null ? "" : root).trim();
+    var stripped = s.replace(/[\\/]+$/, "");
+    return stripped.length > 0 ? stripped : s;
+  }
+
+  var TRUST_KEY = "rawview.trustedProjects.v2";
+
+  function createTrustStore(storage, key) {
+    var storageKey = key || TRUST_KEY;
+
+    function read() {
+      try {
+        var parsed = JSON.parse(storage.getItem(storageKey) || "[]");
+        return Array.isArray(parsed)
+          ? parsed.filter(function (x) {
+              return (
+                !!x && typeof x.root === "string" && typeof x.digest === "string"
+              );
+            })
+          : [];
+      } catch (_err) {
+        return [];
+      }
+    }
+
+    // "trusted", "changed" (trusted before, but the views differ), or "untrusted".
+    function status(root, digest) {
+      var c = canonicalizeRoot(root);
+      if (!c) {
+        return "untrusted";
+      }
+      var entry = read().filter(function (e) {
+        return e.root === c;
+      })[0];
+      if (!entry) {
+        return "untrusted";
+      }
+      return digest && entry.digest === String(digest) ? "trusted" : "changed";
+    }
+
+    return Object.freeze({
+      status: status,
+      isTrusted: function (root, digest) {
+        return status(root, digest) === "trusted";
+      },
+      trust: function (root, digest) {
+        var c = canonicalizeRoot(root);
+        if (!c) {
+          throw new Error("A project root is required to trust a project");
+        }
+        if (!digest) {
+          throw new Error("A view digest is required to trust a project");
+        }
+        var list = read().filter(function (e) {
+          return e.root !== c;
+        });
+        list.push({ root: c, digest: String(digest) });
+        storage.setItem(storageKey, JSON.stringify(list));
+      },
+    });
+  }
+
+  // The CSP tag always comes first in a fresh head. Editing the view's own
+  // <head> would let a comment such as "<!--<head>-->" move the policy out of
+  // effect, so the view markup is only ever placed inside <body>.
+  function injectBridgeIntoHtml(html, token) {
+    if (typeof token !== "string" || token.length < 16) {
+      throw new Error("A per-load bridge token is required");
+    }
     var source = String(html || "");
-    if (/<head[^>]*>/i.test(source)) {
-      return source.replace(/<head[^>]*>/i, function (match) {
-        return match + scriptTag;
-      });
-    }
-    if (/<html[^>]*>/i.test(source)) {
-      return source.replace(/<html[^>]*>/i, function (match) {
-        return match + "<head>" + scriptTag + "</head>";
-      });
-    }
-    return scriptTag + source;
+    return (
+      "<!doctype html><html><head>" +
+      createViewFrameCspTag() +
+      createIframeBootstrapScript(token) +
+      "</head><body>" +
+      source +
+      "</body></html>"
+    );
   }
 
   var defaultBridge = createRawViewBridge();
@@ -370,6 +552,9 @@
     createRawViewBridge: createRawViewBridge,
     createIframeBootstrapScript: createIframeBootstrapScript,
     injectBridgeIntoHtml: injectBridgeIntoHtml,
+    createTrustStore: createTrustStore,
+    canonicalizeRoot: canonicalizeRoot,
+    VIEW_FRAME_CSP: VIEW_FRAME_CSP,
     defaultBridge: defaultBridge,
   });
 })(typeof window !== "undefined" ? window : globalThis);
